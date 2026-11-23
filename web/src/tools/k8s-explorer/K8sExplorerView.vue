@@ -157,7 +157,15 @@ const fbParent = ref('')
 const fbEntries = ref<FileEntry[]>([])
 const fbLoading = ref(false)
 const fbErr = ref('')
+const fbSearch = ref('')
 const fbDirCount = computed(() => fbEntries.value.filter((e) => e.isDir).length)
+
+const filteredFbEntries = computed(() => {
+  const kw = fbSearch.value.trim().toLowerCase()
+  if (!kw) return fbEntries.value
+  return fbEntries.value.filter((e) => e.name.toLowerCase().includes(kw))
+})
+const filteredFbDirCount = computed(() => filteredFbEntries.value.filter((e) => e.isDir).length)
 
 function openFileBrowser(pod: PodDetails) {
   fbPod.value = pod.name
@@ -165,6 +173,7 @@ function openFileBrowser(pod: PodDetails) {
   fbParent.value = ''
   fbEntries.value = []
   fbErr.value = ''
+  fbSearch.value = ''
   fbOpen.value = true
   loadDir('/')
 }
@@ -173,6 +182,7 @@ async function loadDir(path: string) {
   if (!fbPod.value) return
   fbLoading.value = true
   fbErr.value = ''
+  fbSearch.value = ''
   try {
     const clean = path === '/' ? '' : path.replace(/^\/+|\/+$/g, '')
     const r = await http.get<any>(
@@ -390,15 +400,39 @@ onMounted(async () => {
     </div>
 
     <!-- 弹窗：Pod 文件浏览器 -->
-    <el-dialog v-model="fbOpen" :title="`${t('tools.k8s.filesTitle')} · ${fbPod}`" width="720px" append-to-body destroy-on-close class="k8s-dlg" @closed="fbOpen = false">
+    <el-dialog v-model="fbOpen" :title="`${t('tools.k8s.filesTitle')} · ${fbPod}`" width="760px" append-to-body destroy-on-close class="k8s-dlg" @closed="fbOpen = false">
       <div class="k8s-fb-nav">
         <el-button size="small" :disabled="!fbParent" @click="loadDir(fbParent)">{{ t('tools.k8s.parentDir') }}</el-button>
         <span class="k8s-fb-path">{{ fbPath }}</span>
-        <span class="k8s-fb-count">{{ fbEntries.length }} · {{ fbDirCount }} dir</span>
+        <span class="k8s-fb-count">
+          <template v-if="fbSearch.trim()">
+            {{ filteredFbEntries.length }} / {{ fbEntries.length }} · {{ filteredFbDirCount }} dir
+          </template>
+          <template v-else>
+            {{ fbEntries.length }} · {{ fbDirCount }} dir
+          </template>
+        </span>
         <el-button size="small" :loading="fbLoading" @click="loadDir(fbPath)">{{ t('tools.k8s.refresh') }}</el-button>
       </div>
+
+      <!-- 文件名模糊搜索栏 -->
+      <div v-if="fbEntries.length" class="k8s-fb-search">
+        <el-input
+          v-model="fbSearch"
+          size="small"
+          clearable
+          :placeholder="t('tools.k8s.filesSearchPh')"
+          class="k8s-fb-search-input"
+        >
+          <template #prefix>
+            <span class="k8s-fb-search-icon">🔍</span>
+          </template>
+        </el-input>
+      </div>
+
       <div v-if="fbErr" class="k8s-empty">{{ fbErr }}</div>
       <div v-else-if="!fbEntries.length && !fbLoading" class="k8s-empty">{{ t('tools.k8s.filesEmpty') }}</div>
+      <div v-else-if="!filteredFbEntries.length" class="k8s-empty">{{ t('tools.k8s.filesNoMatch') }}</div>
       <div v-else class="k8s-fb-list k8s-scroll">
         <table class="k8s-table">
           <thead>
@@ -410,7 +444,7 @@ onMounted(async () => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="en in fbEntries" :key="en.name" class="k8s-tr">
+            <tr v-for="en in filteredFbEntries" :key="en.name" class="k8s-tr">
               <td class="k8s-td name">
                 <button type="button" class="k8s-cell" :class="{ dir: en.isDir }" @click="onEntryClick(en)">
                   {{ en.isDir ? '📁' : '📄' }} {{ en.name }}
@@ -694,6 +728,20 @@ onMounted(async () => {
   align-items: center;
   gap: 10px;
   margin-bottom: 10px;
+}
+
+.k8s-fb-search {
+  margin-bottom: 10px;
+}
+
+.k8s-fb-search-input {
+  width: 100%;
+}
+
+.k8s-fb-search-icon {
+  font-size: 12px;
+  opacity: 0.65;
+  user-select: none;
 }
 
 .k8s-fb-path {

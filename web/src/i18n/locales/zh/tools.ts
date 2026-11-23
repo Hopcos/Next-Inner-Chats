@@ -255,6 +255,8 @@ export default {
       filesTitle: '容器文件',
       parentDir: '上级目录',
       filesEmpty: '目录为空',
+      filesSearchPh: '搜索当前页面的文件或文件夹名…',
+      filesNoMatch: '无匹配的文件或文件夹',
       filesLoadFailed: '加载目录失败',
       contentEmpty: '文件不存在或为空',
       contentLoadFailed: '读取文件失败',

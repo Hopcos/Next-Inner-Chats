@@ -255,6 +255,8 @@ export default {
       filesTitle: 'Container files',
       parentDir: 'Parent dir',
       filesEmpty: 'Directory is empty',
+      filesSearchPh: 'Search file or folder name in current page…',
+      filesNoMatch: 'No matching files or folders',
       filesLoadFailed: 'Failed to load directory',
       contentEmpty: 'File missing or empty',
       contentLoadFailed: 'Failed to read file',
