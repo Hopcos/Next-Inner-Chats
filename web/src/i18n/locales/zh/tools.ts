@@ -271,7 +271,7 @@ export default {
       desc: '浏览与检索 Schema Registry 中的模式（Schema）：按环境、关键字和版本过滤，查看 Schema 详细定义（字段、Avro/JSON）。',
       environment: '环境',
       keyword: '关键字',
-      keywordPh: '搜索主题（Subject）或 Schema 名称…',
+      keywordPh: '搜索 Schema ID（如 10165）、主题或名称…',
       allVersions: '所有版本',
       query: '查询',
       noRegistryShort: '无 Schema Registry',

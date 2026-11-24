@@ -117,24 +117,69 @@ async function querySchemas() {
   loadingSchemas.value = true
   listErr.value = null
   try {
+    const rawKeyword = keyword.value.trim()
+    const isNumericId = /^\d+$/.test(rawKeyword)
+
+    // 1. 如果用户输入了纯数字（Schema ID），并发发起按 ID 直查（/api/schemas/{id}）
+    const idLookupPromise = isNumericId
+      ? getEnv<SchemaDetail>(
+          `/api/schemas/${encodeURIComponent(rawKeyword)}?environment=${encodeURIComponent(environment.value)}`,
+        )
+          .then((r) => r.data ?? null)
+          .catch(() => null)
+      : Promise.resolve(null)
+
+    // 2. 发起正常的关键字/全量列表查询
     const params = new URLSearchParams()
     params.set('environment', environment.value)
-    if (keyword.value.trim()) params.set('keyword', keyword.value.trim())
+    if (rawKeyword) params.set('keyword', rawKeyword)
     if (allVersions.value) params.set('allVersions', 'true')
-    const r = await getEnv<{
+
+    const listPromise = getEnv<{
       schemas: SchemaSummaryItem[]
       schemaCount: number
       totalSubjects?: number
       matchedSubjects?: number
       truncated?: boolean
     }>(`/api/schemas?${params.toString()}`)
+      .then((r) => r.data ?? null)
+      .catch((e) => {
+        // 若纯数字检索时上游 keyword 报错或无结果，返回空对象交由 ID 查找兜底
+        if (isNumericId) return null
+        throw e
+      })
+
+    const [directDetail, listData] = await Promise.all([idLookupPromise, listPromise])
 
     if (seq !== querySeq) return
-    schemas.value = r.data?.schemas ?? []
-    schemaCount.value = r.data?.schemaCount ?? schemas.value.length
-    totalSubjects.value = r.data?.totalSubjects ?? null
-    matchedSubjects.value = r.data?.matchedSubjects ?? null
-    truncated.value = !!r.data?.truncated
+
+    const combinedList: SchemaSummaryItem[] = []
+
+    // 若按 Schema ID 命中单条，置于结果首位（或唯一展示）
+    if (directDetail && directDetail.schemaId) {
+      combinedList.push({
+        subject: (directDetail.subject as string) || directDetail.schemaName || `schema-${directDetail.schemaId}`,
+        version: (directDetail.version as number) || 1,
+        schemaId: directDetail.schemaId,
+        schemaType: directDetail.schemaType,
+        schemaName: directDetail.schemaName,
+      })
+    }
+
+    // 合并列表接口返回的结果（避免重复项）
+    if (listData?.schemas) {
+      for (const s of listData.schemas) {
+        if (!combinedList.some((item) => item.schemaId === s.schemaId && item.subject === s.subject && item.version === s.version)) {
+          combinedList.push(s)
+        }
+      }
+    }
+
+    schemas.value = combinedList
+    schemaCount.value = combinedList.length
+    totalSubjects.value = listData?.totalSubjects ?? null
+    matchedSubjects.value = isNumericId && directDetail && !listData?.matchedSubjects ? 1 : listData?.matchedSubjects ?? null
+    truncated.value = !!listData?.truncated
 
     // 默认保持选中；如果当前选中的不在新列表，则重置
     if (selectedId.value != null && !schemas.value.some((s) => s.schemaId === selectedId.value)) {
@@ -143,8 +188,10 @@ async function querySchemas() {
       detailPretty.value = ''
       detailHtml.value = ''
     }
-    // 如果无选中项且有结果，自动加载第一项
-    if (selectedId.value == null && schemas.value.length > 0) {
+    // 如果按数字 ID 查询且命中直查详情，直接赋予 detailData，加速展示
+    if (directDetail && schemas.value.length > 0 && schemas.value[0].schemaId === directDetail.schemaId) {
+      void selectSchema(schemas.value[0])
+    } else if (selectedId.value == null && schemas.value.length > 0) {
       void selectSchema(schemas.value[0])
     }
   } catch (e) {

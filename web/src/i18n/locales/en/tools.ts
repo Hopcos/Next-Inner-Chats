@@ -271,7 +271,7 @@ export default {
       desc: 'Browse and explore schemas in Schema Registry: filter by environment, keyword, and version, and view schema definitions (fields, Avro/JSON).',
       environment: 'Environment',
       keyword: 'Keyword',
-      keywordPh: 'Search subject or schema name…',
+      keywordPh: 'Search Schema ID (e.g. 10165), subject or name…',
       allVersions: 'All versions',
       query: 'Query',
       noRegistryShort: 'No Schema Registry',

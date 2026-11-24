@@ -90,12 +90,47 @@ export function installMarkdownMath(md: InstanceType<typeof MarkdownIt>): void {
     return true
   })
 
+  // ---------------- 行内 $$...$$ 容错兜底 ----------------
+  // 当块级解析器因为上方缺少空行、处于列表项中、或者行尾紧跟标点符号而未命中时，
+  // 行内规则作为兜底接管成对的 $$...$$，并以 displayMode 渲染为块级公式，彻底消除公式被原样暴露的问题。
+  md.inline.ruler.after('escape', 'katex_inline_block', (state: MdInlineState, silent: boolean) => {
+    const start = state.pos
+    if (state.src.charCodeAt(start) !== 0x24 /* $ */) return false
+    if (state.src.charCodeAt(start + 1) !== 0x24 /* $ */) return false
+    if (state.src.charCodeAt(start + 2) === 0x24 /* $ */) return false // $$$ 跳过
+
+    // 寻找下一个未转义的闭合 $$
+    let close = -1
+    for (let i = start + 2; i < state.src.length - 1; i++) {
+      if (state.src.charCodeAt(i) === 0x24 && state.src.charCodeAt(i + 1) === 0x24) {
+        let backslashes = 0
+        for (let j = i - 1; j >= 0 && state.src.charCodeAt(j) === 0x5c /* \ */; j--) backslashes++
+        if (backslashes % 2 === 0) {
+          close = i
+          break
+        }
+      }
+    }
+    if (close === -1) return false
+
+    const content = state.src.slice(start + 2, close).trim()
+    if (!content) return false
+
+    if (!silent) {
+      const token = state.push('katex_block', 'katex', 0)
+      token.content = content
+      token.markup = '$$'
+    }
+    state.pos = close + 2
+    return true
+  })
+
   // ---------------- 行内 $...$ ----------------
-  md.inline.ruler.after('escape', 'katex_inline', (state: MdInlineState, silent: boolean) => {
+  md.inline.ruler.after('katex_inline_block', 'katex_inline', (state: MdInlineState, silent: boolean) => {
     const start = state.pos
     if (state.src.charCodeAt(start) !== 0x24 /* $ */) return false
     if (start > 0 && state.src.charCodeAt(start - 1) === 0x24 /* $ */) return false // 紧邻的第二个 $：$$ 标记的一部分
-    if (state.src.charCodeAt(start + 1) === 0x24 /* $ */) return false // 留给块级
+    if (state.src.charCodeAt(start + 1) === 0x24 /* $ */) return false // 留给块级或行内块级兜底
 
     // 找未被奇数个反斜杠转义的闭合 $
     let close = -1
