@@ -156,6 +156,8 @@ export default {
       keywordPh: 'substring filter over key/value',
       minOffset: 'Min offset',
       maxOffset: 'Max offset',
+      minTimestamp: 'Min time',
+      minTimestampPh: 'Select start date & time',
       query: 'Query',
       colTimestamp: 'Timestamp (UTC)',
       colPartition: 'Partition',

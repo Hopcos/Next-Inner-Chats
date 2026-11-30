@@ -156,6 +156,8 @@ export default {
       keywordPh: 'key/value 子串过滤',
       minOffset: '最小偏移',
       maxOffset: '最大偏移',
+      minTimestamp: '起始时间',
+      minTimestampPh: '选择起始日期时间',
       query: '查询',
       colTimestamp: '时间戳 (UTC)',
       colPartition: '分区',

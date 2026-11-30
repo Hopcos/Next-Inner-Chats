@@ -54,6 +54,7 @@ const top = ref<number | null>(null)
 const keyword = ref('')
 const minOffset = ref<number | null>(null)
 const maxOffset = ref<number | null>(null)
+const minTimestamp = ref<Date | string | null>(null)
 
 async function loadEnvs() {
   if (!cfgOk.value) return
@@ -165,6 +166,21 @@ async function query() {
     if (keyword.value.trim()) q.set('keyword', keyword.value.trim())
     if (minOffset.value != null && Number.isFinite(Number(minOffset.value))) q.set('minOffset', String(minOffset.value))
     if (maxOffset.value != null && Number.isFinite(Number(maxOffset.value))) q.set('maxOffset', String(maxOffset.value))
+    if (minTimestamp.value) {
+      if (minTimestamp.value instanceof Date) {
+        q.set('minTimestamp', minTimestamp.value.toISOString())
+      } else if (typeof minTimestamp.value === 'string' && minTimestamp.value.trim()) {
+        const str = minTimestamp.value.trim()
+        const parsed = new Date(str)
+        if (!isNaN(parsed.getTime())) {
+          q.set('minTimestamp', parsed.toISOString())
+        } else {
+          q.set('minTimestamp', str)
+        }
+      } else if (typeof minTimestamp.value === 'number') {
+        q.set('minTimestamp', String(minTimestamp.value))
+      }
+    }
     q.set('order', order.value)
     q.set('deserializer', deserializer.value)
 
@@ -310,6 +326,20 @@ onMounted(async () => {
           <el-input-number v-model="maxOffset" size="small" class="kf-ctrl" :min="0" :controls="false" placeholder="-" />
         </label>
 
+        <label class="kf-field kf-date-field">
+          <span class="kf-label">{{ t('tools.kafka.minTimestamp') }}</span>
+          <el-date-picker
+            v-model="minTimestamp"
+            type="datetime"
+            size="small"
+            class="kf-ctrl kf-date-picker"
+            clearable
+            format="YYYY-MM-DD HH:mm:ss"
+            value-format="YYYY-MM-DDTHH:mm:ss[Z]"
+            :placeholder="t('tools.kafka.minTimestampPh')"
+          />
+        </label>
+
         <div class="kf-actions">
           <el-button type="primary" size="small" :loading="loading" :disabled="!canQuery" @click="query">
             {{ t('tools.kafka.query') }}
@@ -432,6 +462,14 @@ onMounted(async () => {
 
 .kf-wide {
   min-width: 220px;
+}
+
+.kf-date-field {
+  min-width: 190px;
+}
+
+.kf-date-picker {
+  width: 190px !important;
 }
 
 .kf-actions {
