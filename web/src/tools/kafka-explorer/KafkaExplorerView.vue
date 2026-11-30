@@ -287,7 +287,7 @@ onMounted(async () => {
 
         <label class="kf-field">
           <span class="kf-label">{{ t('tools.kafka.count') }} (M)</span>
-          <el-input-number v-model="count" size="small" class="kf-ctrl" :min="1" :max="2000" :controls="false" />
+          <el-input-number v-model="count" size="small" class="kf-ctrl" :min="1" :controls="false" />
         </label>
 
         <label class="kf-field">
