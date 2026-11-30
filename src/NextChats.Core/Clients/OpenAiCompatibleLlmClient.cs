@@ -141,16 +141,24 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
     {
         // ---- 供应商级并发门闩：饱和时排队（等待期间前端持续显示"等待模型响应"），防止并发压垮上游 ----
         SemaphoreSlim? gate = null;
+        var gateAcquired = false;
         if (_maxConcurrentStreams > 0)
         {
             gate = StreamGates.GetOrAdd(_provider.Id, _ => new SemaphoreSlim(_maxConcurrentStreams, _maxConcurrentStreams));
             var gateWaitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             await gate.WaitAsync(ct).ConfigureAwait(false);
+            gateAcquired = true;
             var queueMs = (int)System.Diagnostics.Stopwatch.GetElapsedTime(gateWaitStarted).TotalMilliseconds;
             if (queueMs > 1000)
             {
                 _logger.LogInformation("LLM 流式排队 {QueueMs}ms provider={Provider} model={Model} 并发={Concurrent}",
                     queueMs, _provider.Name, _model, _maxConcurrentStreams);
+            }
+            // 排队过久通常意味着有“已中断但未收尾”的流占着门闩：打 WRN 便于定位（不会静默挂死）
+            if (queueMs > 30_000)
+            {
+                _logger.LogWarning("LLM 流式排队超 30s（可能有流未释放并发门闩）{QueueMs}ms provider={Provider} model={Model}",
+                    queueMs, _provider.Name, _model);
             }
         }
         try
@@ -223,7 +231,8 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         }
         finally
         {
-            gate?.Release();
+            // 只有真正获取到门闩才释放（防御性：避免 WaitAsync 抛取消后误 Release 导致并发上限被放大）
+            if (gateAcquired) gate?.Release();
         }
     }
 

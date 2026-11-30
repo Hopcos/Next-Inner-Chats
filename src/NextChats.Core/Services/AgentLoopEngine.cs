@@ -135,16 +135,52 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
                         SingleReader = true,
                         SingleWriter = true,
                     });
-                    var producer = Task.Run(async () => await ProduceThinkAsync(request, messages, sendToolDefs, trace, lang, outcome, channel.Writer, ct), ct);
+
+                    // 关键：Task.Run 必须传 CancellationToken.None，取消语义由 ProduceThinkAsync 内部处理。
+                    // 若把已取消的 ct 传给 Task.Run，委托根本不会执行 → 通道永远不会被完成 →
+                    // 下面的消费者会永久等待（历史上“请求既不响应也不停止”的根因）。
+                    var producer = Task.Run(
+                        async () => await ProduceThinkAsync(request, messages, sendToolDefs, trace, lang, outcome, channel.Writer, ct),
+                        CancellationToken.None);
+
+                    if (ct.IsCancellationRequested)
+                    {
+                        // 令牌在启动前就已取消：producer 仍会执行并自行写入 INTERRUPTED + 收尾通道，
+                        // 这里无需额外动作；保留此判断只为可观测性。
+                        _logger.LogInformation("[AgentLoop] think dispatched with pre-cancelled token trace={Trace}", trace);
+                    }
 
                     try
                     {
                         // 读取不携带 ct：取消时由生产者写入 INTERRUPTED 事件并完成通道，
                         // 保证中断也有事件可收、消息可持久化为 Stopped。
-                        await foreach (var ev in channel.Reader.ReadAllAsync(CancellationToken.None))
+                        // 同时监视 producer：即使通道未被收尾（异常/历史缺陷），消费者也必须能退出，
+                        // 否则 finally 中的 SafeAwait 与上层 Unregister 永远不会执行（登记项泄漏 → 会话被永久毒化）。
+                        while (true)
                         {
-                            yield return ev;
+                            while (channel.Reader.TryRead(out var pending)) yield return pending;
+                            if (producer.IsCompleted) break;
+
+                            var waitToRead = channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+                            var first = await Task.WhenAny(waitToRead, producer);
+                            if (ReferenceEquals(first, producer))
+                            {
+                                // 生产者已结束：正常路径下通道会在其 finally 中立刻收尾，这里最多再等 1s；
+                                // 若仍未收尾则兜底退出（绝不允许消费者永久等待）。
+                                var completion = channel.Reader.Completion;
+                                if (!completion.IsCompleted)
+                                {
+                                    await Task.WhenAny(completion, Task.Delay(1000));
+                                }
+                                if (!completion.IsCompleted)
+                                {
+                                    _logger.LogWarning("[AgentLoop] think producer ended without completing channel trace={Trace}", trace);
+                                }
+                                break;
+                            }
+                            if (waitToRead.IsCompleted && !waitToRead.Result) break; // 通道已收尾
                         }
+                        while (channel.Reader.TryRead(out var tail)) yield return tail;
                     }
                     finally
                     {
