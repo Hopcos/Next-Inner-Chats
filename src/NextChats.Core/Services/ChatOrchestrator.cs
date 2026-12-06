@@ -230,11 +230,19 @@ public sealed class ChatOrchestrator : IChatOrchestrator
         // ---------- 有效交集工具收集 ----------
         var (roleMcpIds, rolePromptIds, roleSkillIds, roleModelIds) = await _config.GetRoleBindingsAsync(request.UserId, ct);
         var settings = await _config.GetUserSettingsAsync(request.UserId, ct);
+        var (defModelId, defMcpIds, defSkillIds) = await _config.GetRoleDefaultSettingsAsync(request.UserId, ct);
 
         var preferredProviderId = request.ProviderId ?? ParseGuid(GetSetting(settings, SettingProvider));
-        var preferredModelId = request.ModelId ?? ParseGuid(GetSetting(settings, SettingModel));
-        var requestedMcp = request.McpServerIds ?? ParseGuids(GetSetting(settings, SettingMcpServers));
-        var requestedSkills = request.SkillIds ?? ParseGuids(GetSetting(settings, SettingSkills));
+        // 若请求与用户设置均未指定模型，自动回退继承角色的默认模型
+        var preferredModelId = request.ModelId
+            ?? ParseGuid(GetSetting(settings, SettingModel))
+            ?? defModelId;
+
+        // 若请求与用户设置均从未配置过 MCP / Skill（Key 不存在），自动回退继承角色默认启用的清单
+        var requestedMcp = request.McpServerIds
+            ?? (settings.ContainsKey(SettingMcpServers) ? ParseGuids(GetSetting(settings, SettingMcpServers)) : defMcpIds);
+        var requestedSkills = request.SkillIds
+            ?? (settings.ContainsKey(SettingSkills) ? ParseGuids(GetSetting(settings, SettingSkills)) : defSkillIds);
         // 主-从委派开关（用户设置；默认关闭）与 Sub-Agent 模型选择（默认跟随主模型）
         var delegationEnabled = string.Equals(GetSetting(settings, SettingDelegationEnabled), "true", StringComparison.OrdinalIgnoreCase);
         var subAgentModelId = ParseGuid(GetSetting(settings, SettingSubAgentModel));

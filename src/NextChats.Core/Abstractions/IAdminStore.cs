@@ -34,8 +34,17 @@ public interface IAdminStore
 
     Task DeleteRoleAsync(Guid id, CancellationToken ct = default);
 
-    /// <summary>角色 ↔ 资源绑定（Mcp/Prompt/Skill/LLM模型）</summary>
-    Task SetRoleBindingsAsync(Guid roleId, Guid[] mcpIds, Guid[] promptIds, Guid[] skillIds, Guid[] modelIds, CancellationToken ct = default);
+    /// <summary>角色 ↔ 资源绑定（Mcp/Prompt/Skill/LLM模型，并支持标记默认模型、默认开启 MCP 列表与默认开启 Skill 列表）</summary>
+    Task SetRoleBindingsAsync(
+        Guid roleId,
+        Guid[] mcpIds,
+        Guid[] promptIds,
+        Guid[] skillIds,
+        Guid[] modelIds,
+        Guid? defaultModelId = null,
+        Guid[]? defaultMcpServerIds = null,
+        Guid[]? defaultSkillIds = null,
+        CancellationToken ct = default);
 
     // ---------- LLM Provider ----------
     Task<IReadOnlyList<LlmProvider>> ListProvidersAsync(CancellationToken ct = default);

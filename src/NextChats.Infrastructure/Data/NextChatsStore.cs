@@ -94,6 +94,64 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
             TimeSpan.FromMinutes(2), ct);
     }
 
+    public async Task<(Guid? DefaultModelId, Guid[] DefaultMcpServerIds, Guid[] DefaultSkillIds)> GetRoleDefaultSettingsAsync(Guid userId, CancellationToken ct = default)
+    {
+        return await _cache.GetOrAddAsync($"rbac:defaults:{userId}", async token => await LoadRoleDefaultsAsync(userId, token),
+            TimeSpan.FromMinutes(2), ct);
+    }
+
+    private async Task<(Guid? DefaultModelId, Guid[] DefaultMcpServerIds, Guid[] DefaultSkillIds)> LoadRoleDefaultsAsync(Guid userId, CancellationToken ct)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var roles = await db.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .SelectMany(u => u.Roles)
+            .ToListAsync(ct);
+
+        if (roles.Count == 0) return (null, [], []);
+
+        // 默认模型：若有管理员角色优先用管理员角色的默认模型，否则按顺序取第一个非空的默认模型
+        var adminRole = roles.FirstOrDefault(r => r.Code == "admin");
+        var defaultModelId = adminRole?.DefaultModelId ?? roles.Select(r => r.DefaultModelId).FirstOrDefault(id => id.HasValue);
+
+        // 默认 MCP 与 Skill：聚合用户所有角色的默认项并集
+        var defaultMcpIds = new HashSet<Guid>();
+        var defaultSkillIds = new HashSet<Guid>();
+
+        foreach (var r in roles)
+        {
+            if (!string.IsNullOrWhiteSpace(r.DefaultMcpServerIdsJson))
+            {
+                try
+                {
+                    var ids = System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(r.DefaultMcpServerIdsJson);
+                    if (ids is not null) foreach (var id in ids) defaultMcpIds.Add(id);
+                }
+                catch { /* ignore */ }
+            }
+            if (!string.IsNullOrWhiteSpace(r.DefaultSkillIdsJson))
+            {
+                try
+                {
+                    var ids = System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(r.DefaultSkillIdsJson);
+                    if (ids is not null) foreach (var id in ids) defaultSkillIds.Add(id);
+                }
+                catch { /* ignore */ }
+            }
+        }
+
+        // 确保默认启用的项目仍在角色总授权白名单内（防越权）
+        var (allowedMcps, _, allowedSkills, allowedModels) = await GetRoleBindingsAsync(userId, ct);
+        if (defaultModelId.HasValue && !allowedModels.Contains(defaultModelId.Value) && adminRole is null)
+        {
+            defaultModelId = null;
+        }
+        defaultMcpIds.IntersectWith(allowedMcps);
+        defaultSkillIds.IntersectWith(allowedSkills);
+
+        return (defaultModelId, defaultMcpIds.ToArray(), defaultSkillIds.ToArray());
+    }
+
     private async Task<(Guid[] McpServerIds, Guid[] PromptIds, Guid[] SkillIds, Guid[] ModelIds)> LoadBindingsAsync(Guid userId, CancellationToken ct)
     {
         await using var db = await _db.CreateDbContextAsync(ct);
@@ -806,7 +864,16 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
         await _cache.RemoveByPrefixAsync("rbac:", ct);
     }
 
-    public async Task SetRoleBindingsAsync(Guid roleId, Guid[] mcpIds, Guid[] promptIds, Guid[] skillIds, Guid[] modelIds, CancellationToken ct = default)
+    public async Task SetRoleBindingsAsync(
+        Guid roleId,
+        Guid[] mcpIds,
+        Guid[] promptIds,
+        Guid[] skillIds,
+        Guid[] modelIds,
+        Guid? defaultModelId = null,
+        Guid[]? defaultMcpServerIds = null,
+        Guid[]? defaultSkillIds = null,
+        CancellationToken ct = default)
     {
         await using var db = await _db.CreateDbContextAsync(ct);
         var role = await db.Roles
@@ -824,6 +891,16 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
         role.Prompts = await db.Prompts.Where(p => promptIds.Contains(p.Id)).ToListAsync(ct);
         role.Skills = await db.Skills.Where(s => skillIds.Contains(s.Id)).ToListAsync(ct);
         role.Models = await db.LlmModels.Where(m => modelIds.Contains(m.Id)).ToListAsync(ct);
+
+        // 默认配置落库（校验：默认选中的项目必须在已授权的绑定范围内）
+        role.DefaultModelId = defaultModelId.HasValue && modelIds.Contains(defaultModelId.Value) ? defaultModelId : null;
+        role.DefaultMcpServerIdsJson = defaultMcpServerIds is { Length: > 0 }
+            ? System.Text.Json.JsonSerializer.Serialize(defaultMcpServerIds.Where(id => mcpIds.Contains(id)).Distinct())
+            : null;
+        role.DefaultSkillIdsJson = defaultSkillIds is { Length: > 0 }
+            ? System.Text.Json.JsonSerializer.Serialize(defaultSkillIds.Where(id => skillIds.Contains(id)).Distinct())
+            : null;
+
         await db.SaveChangesAsync(ct);
         await _cache.RemoveByPrefixAsync("rbac:", ct);
     }

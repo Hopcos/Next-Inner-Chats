@@ -180,6 +180,10 @@ public static class InfrastructureExtensions
                 );
                 CREATE INDEX "IX_RoleModelBindings_ModelsId" ON "RoleModelBindings" ("ModelsId");
                 """);
+            // 角色默认配置补列：默认模型、默认开启 MCP 列表 JSON、默认开启 Skill 列表 JSON
+            await AddColumnIfMissingAsync(conn, "Roles", "DefaultModelId", "TEXT");
+            await AddColumnIfMissingAsync(conn, "Roles", "DefaultMcpServerIdsJson", "TEXT");
+            await AddColumnIfMissingAsync(conn, "Roles", "DefaultSkillIdsJson", "TEXT");
             // ---------- 内部鉴权：账号类型列 + (AuthType, Username) 组合唯一索引 ----------
             await AddColumnIfMissingAsync(conn, "Users", "AuthType", "TEXT NOT NULL DEFAULT 'default'");
             // 只读模式（默认 false）：管理员可被标记为只读，仅可查看后台

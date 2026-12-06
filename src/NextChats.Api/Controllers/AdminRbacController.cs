@@ -102,8 +102,24 @@ public sealed class AdminRoleController(IAdminStore store, IConfigStore config, 
             promptIds = r.Prompts.Select(p => p.Id).ToList(),
             skillIds = r.Skills.Select(s => s.Id).ToList(),
             modelIds = r.Models.Select(m => m.Id).ToList(),
+            defaultModelId = r.DefaultModelId,
+            defaultMcpServerIds = ParseGuids(r.DefaultMcpServerIdsJson),
+            defaultSkillIds = ParseGuids(r.DefaultSkillIdsJson),
             userCount = 0,
         }));
+    }
+
+    private static List<Guid> ParseGuids(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(json) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     public sealed record RoleInput(string Name, string Code, string? Description);
@@ -143,16 +159,40 @@ public sealed class AdminRoleController(IAdminStore store, IConfigStore config, 
         }
     }
 
-    public sealed record BindingsInput(Guid[] McpServerIds, Guid[] PromptIds, Guid[] SkillIds, Guid[] ModelIds);
+    public sealed record BindingsInput(
+        Guid[] McpServerIds,
+        Guid[] PromptIds,
+        Guid[] SkillIds,
+        Guid[] ModelIds,
+        Guid? DefaultModelId = null,
+        Guid[]? DefaultMcpServerIds = null,
+        Guid[]? DefaultSkillIds = null);
 
-    /// <summary>角色 ↔ MCP/Prompt/Skill/LLM模型 绑定</summary>
+    /// <summary>角色 ↔ MCP/Prompt/Skill/LLM模型 绑定（支持保存该角色的默认模型、默认开启 MCP 列表与默认开启 Skill 列表）</summary>
     [HttpPut("{id:guid}/bindings")]
     public async Task<IActionResult> SetBindings(Guid id, [FromBody] BindingsInput input)
     {
-        await store.SetRoleBindingsAsync(id, input.McpServerIds, input.PromptIds, input.SkillIds, input.ModelIds);
+        await store.SetRoleBindingsAsync(
+            id,
+            input.McpServerIds,
+            input.PromptIds,
+            input.SkillIds,
+            input.ModelIds,
+            input.DefaultModelId,
+            input.DefaultMcpServerIds,
+            input.DefaultSkillIds);
         await config.InvalidateConfigCacheAsync();
         await audit.RecordAsync(AuditCategory.Admin, "ROLE.BINDINGS", $"trc_{Guid.NewGuid():N}"[..24], UserId, id.ToString(),
-            detail: new { mcpCount = input.McpServerIds.Length, promptCount = input.PromptIds.Length, skillCount = input.SkillIds.Length, modelCount = input.ModelIds.Length });
+            detail: new
+            {
+                mcpCount = input.McpServerIds.Length,
+                promptCount = input.PromptIds.Length,
+                skillCount = input.SkillIds.Length,
+                modelCount = input.ModelIds.Length,
+                defaultModelId = input.DefaultModelId,
+                defaultMcpCount = input.DefaultMcpServerIds?.Length ?? 0,
+                defaultSkillCount = input.DefaultSkillIds?.Length ?? 0,
+            });
         return NoContent();
     }
 }

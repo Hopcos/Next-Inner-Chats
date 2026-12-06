@@ -134,11 +134,39 @@ public sealed class MeController(
     private static bool IsValidToolKey(string toolKey)
         => !string.IsNullOrWhiteSpace(toolKey) && toolKey.Length <= 64 && toolKey.All(c => char.IsLetterOrDigit(c) || c == '-' || c == '_');
 
-    /// <summary>读取个人设置（JSON 值原样返回，前端解析）</summary>
+    /// <summary>读取个人设置（当用户尚未个性化设置 chat.modelId / chat.mcpServers / chat.skills 时，智能回退继承角色默认配置）</summary>
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings()
     {
-        var settings = await config.GetUserSettingsAsync(UserId);
+        var settings = new Dictionary<string, string>(await config.GetUserSettingsAsync(UserId));
+        var (defModelId, defMcpIds, defSkillIds) = await config.GetRoleDefaultSettingsAsync(UserId);
+
+        // 模型默认继承：若用户未设置过 chat.modelId（且角色有默认配置），自动填入角色默认模型及其对应供应商
+        if (!settings.TryGetValue("chat.modelId", out var userModelId) || string.IsNullOrWhiteSpace(userModelId))
+        {
+            if (defModelId.HasValue)
+            {
+                var model = await admin.GetModelAsync(defModelId.Value);
+                if (model is not null && model.Enabled)
+                {
+                    settings["chat.modelId"] = model.Id.ToString().ToLowerInvariant();
+                    settings["chat.providerId"] = model.ProviderId.ToString().ToLowerInvariant();
+                }
+            }
+        }
+
+        // MCP 清单默认继承：若用户从未配置过 chat.mcpServers（Key 不存在），自动回退角色默认启用的 MCP 清单
+        if (!settings.ContainsKey("chat.mcpServers") && defMcpIds.Length > 0)
+        {
+            settings["chat.mcpServers"] = JsonSerializer.Serialize(defMcpIds.Select(id => id.ToString().ToLowerInvariant()));
+        }
+
+        // Skill 清单默认继承：若用户从未配置过 chat.skills（Key 不存在），自动回退角色默认启用的 Skill 清单
+        if (!settings.ContainsKey("chat.skills") && defSkillIds.Length > 0)
+        {
+            settings["chat.skills"] = JsonSerializer.Serialize(defSkillIds.Select(id => id.ToString().ToLowerInvariant()));
+        }
+
         return Ok(settings);
     }
 

@@ -22,7 +22,15 @@ const activeRole = ref<RoleDto | null>(null)
 const activeTab = ref('mcp')
 const filterText = ref('')
 
-const bindings = reactive({ mcpServerIds: [] as string[], promptIds: [] as string[], skillIds: [] as string[], modelIds: [] as string[] })
+const bindings = reactive({
+  mcpServerIds: [] as string[],
+  promptIds: [] as string[],
+  skillIds: [] as string[],
+  modelIds: [] as string[],
+  defaultModelId: null as string | null,
+  defaultMcpServerIds: [] as string[],
+  defaultSkillIds: [] as string[],
+})
 
 // 过滤后的列表
 const filteredMcps = computed(() => {
@@ -159,14 +167,58 @@ function openBindings(row: RoleDto) {
   bindings.promptIds = [...row.promptIds]
   bindings.skillIds = [...row.skillIds]
   bindings.modelIds = [...row.modelIds]
+  bindings.defaultModelId = row.defaultModelId ?? null
+  bindings.defaultMcpServerIds = [...(row.defaultMcpServerIds ?? [])]
+  bindings.defaultSkillIds = [...(row.defaultSkillIds ?? [])]
   activeTab.value = 'mcp'
   filterText.value = ''
   bindDialog.value = true
 }
 
+function toggleDefaultMcp(id: string) {
+  const i = bindings.defaultMcpServerIds.indexOf(id)
+  if (i >= 0) {
+    bindings.defaultMcpServerIds.splice(i, 1)
+  } else {
+    bindings.defaultMcpServerIds.push(id)
+    if (!bindings.mcpServerIds.includes(id)) {
+      bindings.mcpServerIds.push(id)
+    }
+  }
+}
+
+function toggleDefaultSkill(id: string) {
+  const i = bindings.defaultSkillIds.indexOf(id)
+  if (i >= 0) {
+    bindings.defaultSkillIds.splice(i, 1)
+  } else {
+    bindings.defaultSkillIds.push(id)
+    if (!bindings.skillIds.includes(id)) {
+      bindings.skillIds.push(id)
+    }
+  }
+}
+
+function setDefaultModel(id: string) {
+  if (bindings.defaultModelId === id) {
+    bindings.defaultModelId = null
+  } else {
+    bindings.defaultModelId = id
+    if (!bindings.modelIds.includes(id)) {
+      bindings.modelIds.push(id)
+    }
+  }
+}
+
 async function saveBindings() {
   const role = activeRole.value
   if (!role) return
+  // 清理：如果授权被取消，则对应的默认项也自动移除
+  bindings.defaultMcpServerIds = bindings.defaultMcpServerIds.filter(id => bindings.mcpServerIds.includes(id))
+  bindings.defaultSkillIds = bindings.defaultSkillIds.filter(id => bindings.skillIds.includes(id))
+  if (bindings.defaultModelId && !bindings.modelIds.includes(bindings.defaultModelId)) {
+    bindings.defaultModelId = null
+  }
   try {
     await http.put(`/api/admin/roles/${role.id}/bindings`, bindings)
     bindDialog.value = false
@@ -273,6 +325,9 @@ onMounted(load)
               </span>
             </template>
             <div class="tab-pane-content">
+              <div class="model-tip-banner">
+                💡 {{ t('admin.roles.defaultMcpTip') }}
+              </div>
               <div class="summary-line">
                 {{ t('admin.roles.totalSelected', { selected: bindings.mcpServerIds.length, total: allMcps.length }) }}
               </div>
@@ -295,6 +350,17 @@ onMounted(load)
                         {{ m.description }}
                       </div>
                     </el-checkbox>
+                    <div class="card-default-action">
+                      <el-button
+                        size="small"
+                        :type="bindings.defaultMcpServerIds.includes(m.id) ? 'warning' : 'default'"
+                        :plain="!bindings.defaultMcpServerIds.includes(m.id)"
+                        class="default-btn"
+                        @click.stop="toggleDefaultMcp(m.id)"
+                      >
+                        {{ bindings.defaultMcpServerIds.includes(m.id) ? `★ ${t('admin.roles.defaultBadge')}` : t('admin.roles.markDefault') }}
+                      </el-button>
+                    </div>
                   </div>
                   <el-empty v-if="filteredMcps.length === 0" :description="t('admin.roles.emptyList')" :image-size="60" />
                 </el-checkbox-group>
@@ -358,6 +424,9 @@ onMounted(load)
               </span>
             </template>
             <div class="tab-pane-content">
+              <div class="model-tip-banner">
+                💡 {{ t('admin.roles.defaultSkillTip') }}
+              </div>
               <div class="summary-line">
                 {{ t('admin.roles.totalSelected', { selected: bindings.skillIds.length, total: allSkills.length }) }}
               </div>
@@ -378,6 +447,17 @@ onMounted(load)
                         {{ s.description || s.summary }}
                       </div>
                     </el-checkbox>
+                    <div class="card-default-action">
+                      <el-button
+                        size="small"
+                        :type="bindings.defaultSkillIds.includes(s.id) ? 'success' : 'default'"
+                        :plain="!bindings.defaultSkillIds.includes(s.id)"
+                        class="default-btn"
+                        @click.stop="toggleDefaultSkill(s.id)"
+                      >
+                        {{ bindings.defaultSkillIds.includes(s.id) ? `★ ${t('admin.roles.defaultBadge')}` : t('admin.roles.markDefault') }}
+                      </el-button>
+                    </div>
                   </div>
                   <el-empty v-if="filteredSkills.length === 0" :description="t('admin.roles.emptyList')" :image-size="60" />
                 </el-checkbox-group>
@@ -401,6 +481,9 @@ onMounted(load)
             <div class="tab-pane-content">
               <div class="model-tip-banner">
                 💡 {{ t('admin.roles.modelUnboundTip') }}
+                <div style="margin-top: 4px; font-weight: 500;">
+                  ⭐ {{ t('admin.roles.defaultModelTip') }}
+                </div>
               </div>
               <div class="summary-line">
                 {{ t('admin.roles.totalSelected', { selected: bindings.modelIds.length, total: totalAvailableModels }) }}
@@ -418,7 +501,7 @@ onMounted(load)
                         v-for="m in pr.models"
                         :key="m.id"
                         class="bind-item-card model-card"
-                        :class="{ selected: bindings.modelIds.includes(m.id), disabled: !m.enabled }"
+                        :class="{ selected: bindings.modelIds.includes(m.id), disabled: !m.enabled, isDefault: bindings.defaultModelId === m.id }"
                       >
                         <el-checkbox :value="m.id" :disabled="!m.enabled" class="bind-checkbox">
                           <div class="item-title">
@@ -430,6 +513,18 @@ onMounted(load)
                             {{ pr.name }}
                           </div>
                         </el-checkbox>
+                        <div class="card-default-action">
+                          <el-button
+                            size="small"
+                            :type="bindings.defaultModelId === m.id ? 'danger' : 'default'"
+                            :plain="bindings.defaultModelId !== m.id"
+                            :disabled="!m.enabled"
+                            class="default-btn"
+                            @click.stop="setDefaultModel(m.id)"
+                          >
+                            {{ bindings.defaultModelId === m.id ? `★ ${t('admin.roles.defaultBadge')}` : t('admin.roles.markDefault') }}
+                          </el-button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -681,6 +776,30 @@ onMounted(load)
 .stat-pill b {
   color: var(--el-color-primary, #409eff);
   margin-left: 2px;
+}
+
+.bind-item-card {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.card-default-action {
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+
+.default-btn {
+  font-size: 11px !important;
+  padding: 2px 7px !important;
+  height: 22px !important;
+  border-radius: 4px;
+}
+
+.bind-item-card.isDefault {
+  border-color: #f56c6c !important;
+  background: rgba(245, 108, 108, 0.08) !important;
 }
 
 .footer-actions {

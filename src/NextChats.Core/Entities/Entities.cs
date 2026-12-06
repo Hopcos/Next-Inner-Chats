@@ -102,6 +102,15 @@ public class AppRole
     /// <summary>角色可用的 LLM 模型（角色绑定后，拥有该角色的用户才能看到并选择这些模型）</summary>
     public List<LlmModel> Models { get; set; } = [];
 
+    /// <summary>该角色默认使用的模型 ID（用户未配置个性化模型时自动采用）</summary>
+    public Guid? DefaultModelId { get; set; }
+
+    /// <summary>该角色默认启用的 MCP 服务 ID 列表 JSON（如 ["guid1", "guid2"]，用户未配置时自动采用）</summary>
+    public string? DefaultMcpServerIdsJson { get; set; }
+
+    /// <summary>该角色默认启用的 Skill 技能 ID 列表 JSON（如 ["guid1", "guid2"]，用户未配置时自动采用）</summary>
+    public string? DefaultSkillIdsJson { get; set; }
+
     /// <summary>内部鉴权配置（作为该鉴权账号登录时的默认角色）</summary>
     public List<InternalAuthProvider> InternalAuthProviders { get; set; } = [];
 }

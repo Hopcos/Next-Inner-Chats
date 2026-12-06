@@ -41,6 +41,9 @@ public interface IConfigStore
     /// <summary>用户在角色层可用的配置集合（缓存 + 失效）</summary>
     Task<(Guid[] McpServerIds, Guid[] PromptIds, Guid[] SkillIds, Guid[] ModelIds)> GetRoleBindingsAsync(Guid userId, CancellationToken ct = default);
 
+    /// <summary>用户所属角色的默认配置聚合（当用户未显式配置个性化偏好时回退采用）</summary>
+    Task<(Guid? DefaultModelId, Guid[] DefaultMcpServerIds, Guid[] DefaultSkillIds)> GetRoleDefaultSettingsAsync(Guid userId, CancellationToken ct = default);
+
     /// <summary>用户角色绑定授权的 LLM 模型集合（用于模型可见性过滤）</summary>
     Task<Guid[]> GetRoleModelIdsAsync(Guid userId, CancellationToken ct = default);
 

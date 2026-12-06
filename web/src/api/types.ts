@@ -137,6 +137,9 @@ export interface RoleDto {
   promptIds: string[]
   skillIds: string[]
   modelIds: string[]
+  defaultModelId?: string | null
+  defaultMcpServerIds?: string[]
+  defaultSkillIds?: string[]
 }
 
 export interface UserDto {
