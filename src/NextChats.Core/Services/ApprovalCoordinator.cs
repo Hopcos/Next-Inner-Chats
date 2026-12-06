@@ -14,12 +14,14 @@ namespace NextChats.Core.Services;
 public sealed class ApprovalCoordinator : IApprovalCoordinator
 {
     private readonly IChatStore _store;
+    private readonly IUserEventBus _events;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<ApprovalDecision>> _waiters = new();
 
-    public ApprovalCoordinator(IChatStore store, ILogger<ApprovalCoordinator> logger)
+    public ApprovalCoordinator(IChatStore store, IUserEventBus events, ILogger<ApprovalCoordinator> logger)
     {
         _store = store;
+        _events = events;
         _logger = logger;
     }
 
@@ -40,6 +42,16 @@ public sealed class ApprovalCoordinator : IApprovalCoordinator
         await _store.CreateApprovalAsync(approval, ct);
         _waiters[approval.Id] = new TaskCompletionSource<ApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
         _logger.LogInformation("审批已创建 {ApprovalId} trace={TraceId} tool={Server}.{Tool}", approval.Id, traceId, serverName, toolName);
+
+        // 用户级事件：审批出现即推送（后台运行时无人盯屏也能及时转达；不含参数正文）
+        _events.Publish(userId, "approval.requested", new
+        {
+            approvalId = approval.Id,
+            sessionId,
+            serverName,
+            toolName,
+            expiresAt = approval.ExpiresAt,
+        });
         return approval;
     }
 
@@ -69,16 +81,20 @@ public sealed class ApprovalCoordinator : IApprovalCoordinator
             approval.DecidedAt = DateTimeOffset.UtcNow;
             approval.Reason = Texts.Get("APPROVAL_EXPIRED_REASON", "en");
             await _store.UpdateApprovalAsync(approval, CancellationToken.None).ConfigureAwait(false);
+            _events.Publish(approval.UserId, "approval.decided", new { approvalId, status = "expired" });
         }
         return null;
     }
 
     public async Task<bool> NotifyDecisionAsync(Guid approvalId, ApprovalDecision decision, string decidedBy, string? reason, CancellationToken ct)
+        => await NotifyDecisionWithOutcomeAsync(approvalId, decision, decidedBy, reason, ct) != ApprovalDecisionOutcome.NotPending;
+
+    public async Task<ApprovalDecisionOutcome> NotifyDecisionWithOutcomeAsync(Guid approvalId, ApprovalDecision decision, string decidedBy, string? reason, CancellationToken ct)
     {
         var approval = await _store.GetApprovalAsync(approvalId, ct);
         if (approval is null || approval.Status != ApprovalStatus.Pending)
         {
-            return false;
+            return ApprovalDecisionOutcome.NotPending;
         }
 
         approval.Status = decision == ApprovalDecision.Approved ? ApprovalStatus.Approved : ApprovalStatus.Rejected;
@@ -90,7 +106,21 @@ public sealed class ApprovalCoordinator : IApprovalCoordinator
         if (_waiters.TryRemove(approvalId, out var tcs))
         {
             tcs.TrySetResult(decision);
+            _events.Publish(approval.UserId, "approval.decided", new
+            {
+                approvalId,
+                status = approval.Status == ApprovalStatus.Approved ? "approved" : "rejected",
+            });
+            return ApprovalDecisionOutcome.Applied;
         }
-        return true;
+
+        // 没有等待者（运行已超时、已中断，或进程重启）：库已更新，但本次批准不会让任何 Agent 继续
+        _logger.LogWarning("审批 {ApprovalId} 已记录决策，但当前没有等待者（运行可能已结束/重启）", approvalId);
+        _events.Publish(approval.UserId, "approval.decided", new
+        {
+            approvalId,
+            status = approval.Status == ApprovalStatus.Approved ? "approved" : "rejected",
+        });
+        return ApprovalDecisionOutcome.RecordedNoWaiter;
     }
 }

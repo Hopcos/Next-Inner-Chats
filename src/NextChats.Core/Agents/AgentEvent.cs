@@ -230,4 +230,7 @@ public sealed class JsonUsage
     public int ToolErrors { get; set; }
 
     public int Approvals { get; set; }
+
+    /// <summary>因审批超时（或被拒绝）跳过的工具数；A2A 门面据此在 metadata 标注 skippedApprovals</summary>
+    public int SkippedApprovals { get; set; }
 }

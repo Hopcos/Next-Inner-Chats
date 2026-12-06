@@ -290,14 +290,16 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
                         }
 
                         usage.Approvals++;
+                        // 审批等待时长：调用方按请求指定（后台运行可更长），否则用全局默认
+                        var approvalTimeout = TimeSpan.FromSeconds(
+                            request.ApprovalTimeoutSeconds > 0 ? request.ApprovalTimeoutSeconds : _policyOptions.Value.ApprovalTimeoutSeconds);
                         var approval = await _approvals.CreateAsync(request.UserId, request.SessionId, trace,
                             tool.ServerName, tool.Name, call.Arguments,
-                            TimeSpan.FromSeconds(_policyOptions.Value.ApprovalTimeoutSeconds), ct);
+                            approvalTimeout, ct);
                         yield return AgentEvent.ToolStart(tool.ServerName, tool.Name, argsJson, true, approval.Id, trace, callId);
                         yield return AgentEvent.ApprovalUpdated(approval.Id, "pending", trace);
 
-                        var decision = await _approvals.WaitForDecisionAsync(approval.Id,
-                            TimeSpan.FromSeconds(_policyOptions.Value.ApprovalTimeoutSeconds), ct);
+                        var decision = await _approvals.WaitForDecisionAsync(approval.Id, approvalTimeout, ct);
 
                         if (ct.IsCancellationRequested)
                         {
@@ -307,6 +309,7 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
 
                         if (decision is null)
                         {
+                            usage.SkippedApprovals++;
                             yield return AgentEvent.ApprovalUpdated(approval.Id, "expired", trace);
                             var timeoutMsg = Texts.Get("APPROVAL_TIMEOUT_TOOL", lang);
                             messages.Add(LlmChatMessage.ToolResult(call.Id, timeoutMsg));
@@ -314,6 +317,7 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
                         }
                         else if (decision == ApprovalDecision.Rejected)
                         {
+                            usage.SkippedApprovals++;
                             yield return AgentEvent.ApprovalUpdated(approval.Id, "rejected", trace);
                             var rejectedMsg = Texts.Get("APPROVAL_REJECTED_TOOL", lang);
                             messages.Add(LlmChatMessage.ToolResult(call.Id, rejectedMsg));

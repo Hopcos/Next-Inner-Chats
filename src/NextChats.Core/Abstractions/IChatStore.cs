@@ -56,6 +56,13 @@ public interface IChatStore
 
     Task<ToolApproval> UpdateApprovalAsync(ToolApproval approval, CancellationToken ct = default);
 
+    /// <summary>
+    /// 把遗留的 Pending 审批统一置为 Expired（启动时调用）。
+    /// 审批等待者存在进程内存里，进程重启后没人再等待，若不清理会出现“库里待审批、实际无人等”的幽灵项。
+    /// 返回被清理的条数。
+    /// </summary>
+    Task<int> ExpirePendingApprovalsAsync(CancellationToken ct = default);
+
     // ---------- 用量/可观测 ----------
     Task RecordUsageAsync(TokenUsageRecord record, CancellationToken ct = default);
 

@@ -57,6 +57,10 @@ export default {
     INTERNAL_ERROR: '服务器内部错误',
     HTTP_ERROR: '请求失败',
     STREAM_ERROR: '流式请求失败',
+    RUN_NOT_FOUND: '该会话没有进行中的运行',
+    RUN_NOT_REPLAYABLE: '运行事件缓冲已满，无法回放（已重新加载历史）',
+    RUN_LIMIT: '并行运行数已达上限，请稍后重试',
+    APPROVAL_NO_RUN: '该审批已记录，但对应的运行已结束，批准不会再生效',
     UNKNOWN: '发生错误',
   },
 }

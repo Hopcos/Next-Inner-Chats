@@ -57,6 +57,18 @@ public sealed record ChatStreamRequest
     /// Api 层已把 base64 落盘（uploads/chat），随用户消息持久化，前端刷新后据此恢复图片。null = 无图。
     /// </summary>
     public string? AttachmentsJson { get; init; }
+
+    /// <summary>
+    /// 本次运行的审批等待时长（秒，可选）。服务端夹在 30–900；null/0 = 使用全局 Policy:ApprovalTimeoutSeconds。
+    /// 后台运行（无人盯着屏幕）可传更大值，例如 600。
+    /// </summary>
+    public int? ApprovalTimeoutSeconds { get; init; }
+
+    /// <summary>
+    /// 仅只读工具模式（A2A 委派会话专用）：开启后仅注入只读安全工具（前缀为 get/list/search/query/read/fetch/describe 等），
+    /// 强行剔除所有修改/写操作（如 create/update/edit/transition/add_comment/delete/write 等），以配置级别保证 A2A 委派的安全。
+    /// </summary>
+    public bool ReadOnlyToolsOnly { get; init; }
 }
 
 /// <summary>

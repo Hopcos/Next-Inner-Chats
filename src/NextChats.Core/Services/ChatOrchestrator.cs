@@ -360,6 +360,15 @@ public sealed class ChatOrchestrator : IChatOrchestrator
         // ---------- 工具名称消歧（多 MCP 服务器可能存在同名工具，如 list_environments） ----------
         unifiedTools = ToolDisambiguator.Disambiguate(unifiedTools).ToList();
 
+        // ---------- 仅只读工具模式（A2A 委派专用）：强制剔除一切修改/写操作 ----------
+        if (request.ReadOnlyToolsOnly)
+        {
+            var beforeCount = unifiedTools.Count;
+            unifiedTools = unifiedTools.Where(IsReadOnlyTool).ToList();
+            _logger.LogInformation("[Orchestrator] A2A read-only tool filtering: {Before} -> {After} tools",
+                beforeCount, unifiedTools.Count);
+        }
+
         // ---------- 图片：所选模型支持视觉 → 多模态直接发给 LLM；否则走 MCP 视觉识别为文本 ----------
         var visionLines = new List<string>();
         int ocrMs = 0;
@@ -603,6 +612,7 @@ public sealed class ChatOrchestrator : IChatOrchestrator
             // 思考模式：前端全局开关（默认启用）+ 强度（默认 high）；映射在客户端统一执行
             ThinkingEnabled = request.ThinkingEnabled ?? true,
             ThinkingEffort = ParseEffort(request.ThinkingEffort) ?? NextChats.Core.Domain.LlmThinkingEffort.High,
+            ApprovalTimeoutSeconds = request.ApprovalTimeoutSeconds ?? 0,
             ToolExecutor = (tool, args, t, tct) => ExecuteToolAsync(tool, args, t, tct, request2, servers, skillByName, lang, subAgentModelId, wsCtx, sessionImages),
         };
 
@@ -779,6 +789,9 @@ public sealed class ChatOrchestrator : IChatOrchestrator
         }
 
         // ---------- 持久化助手消息 + 用量 + 幂等 ----------
+        // 落库一律使用不可取消的令牌：运行可能因“时长上限 / 服务停止 / 客户端断开”取消，
+        // 若沿用请求令牌，则超时/断线时这些写库操作会抛取消异常 → 内容丢失（历史缺陷）。
+        var persistCt = CancellationToken.None;
         var roundsJson = roundBufs.Count > 0
             ? JsonSerializer.Serialize(roundBufs.Select(r => new
             {
@@ -815,7 +828,7 @@ public sealed class ChatOrchestrator : IChatOrchestrator
             PlannerInputTokens = donePlannerIn,
             PlannerOutputTokens = donePlannerOut,
             TraceId = trace,
-        }, ct);
+        }, persistCt);
 
         // 老数据默认标题兼容：空串/旧"新会话"都按未命名处理（前端展示 fallback 文案）
         session.Title = string.IsNullOrWhiteSpace(session.Title) || session.Title == "新会话"
@@ -823,7 +836,7 @@ public sealed class ChatOrchestrator : IChatOrchestrator
             : session.Title;
         session.LastMessageAt = DateTimeOffset.UtcNow;
         session.UpdatedAt = DateTimeOffset.UtcNow;
-        await _chat.UpdateSessionAsync(session, ct);
+        await _chat.UpdateSessionAsync(session, persistCt);
 
         await _chat.RecordUsageAsync(new TokenUsageRecord
         {
@@ -844,18 +857,18 @@ public sealed class ChatOrchestrator : IChatOrchestrator
             ToolErrorCount = toolTrace.Count(t => t.TryGetPropertyValue("errorCode", out var e) && e is not null),
             ApprovalCount = toolTrace.Count(t => t.TryGetPropertyValue("approvalId", out var a) && a is not null),
             Rounds = doneRounds,
-        }, ct);
+        }, persistCt);
 
         await _chat.StoreIdempotencyAsync(request.UserId,
             IdempotencyKey(request.UserId, request.ClientMessageId ?? Guid.NewGuid().ToString("N")),
-            JsonSerializer.Serialize(new { messageId = assistantMessage.Id, sessionId = session.Id }), ct);
+            JsonSerializer.Serialize(new { messageId = assistantMessage.Id, sessionId = session.Id }), persistCt);
 
         await _audit.RecordAsync(
             assistantStatus == MessageStatus.Failed ? AuditCategory.Security : AuditCategory.Chat,
             assistantStatus == MessageStatus.Failed ? "CHAT.FAILED" : "CHAT.COMPLETE",
             trace, request.UserId, session.Id.ToString(),
             new { status = assistantStatus.ToString(), model, promptTokens = totalUsage?.PromptTokens ?? 0, completionTokens = totalUsage?.CompletionTokens ?? 0, failureCode, failureMessage },
-            ct: ct);
+            ct: persistCt);
     }
 
     /// <summary>统一工具执行器：Skill 元工具 → SkillExecutionEngine；MCP 工具 → IMcpDriver；内置工具 → 本地执行器</summary>
@@ -1521,6 +1534,57 @@ public sealed class ChatOrchestrator : IChatOrchestrator
     }
 
     private static string IdempotencyKey(Guid userId, string clientMessageId) => $"{userId}:{clientMessageId}";
+
+    /// <summary>
+    /// 判断是否为只读工具（A2A 只读白名单防护）：
+    /// 必须以只读动词开头（get/list/search/query/read/fetch/describe/find/check/ping/count/discover 等），
+    /// 且绝对不能包含写操作特征词（create/update/edit/delete/write/transition/comment/remove/insert/set 等）。
+    /// </summary>
+    private static bool IsReadOnlyTool(UnifiedTool tool)
+    {
+        var raw = (tool.EffectiveRawName ?? tool.Name ?? "").ToLowerInvariant();
+
+        // 强排除写/改类词根（防止如 get_and_update_issue、find_and_delete 之类的变体，或 jira_update_issue、jira_transition_issue）
+        var writeKeywords = new[]
+        {
+            "create", "update", "edit", "delete", "write", "transition", "comment",
+            "remove", "insert", "add", "drop", "truncate", "purge", "destroy",
+            "exec", "shell", "run", "send", "post", "transfer", "pay", "charge",
+            "publish", "release", "deploy", "revoke", "ban", "unban", "propose",
+            "save", "patch", "modify", "record", "kill", "touch", "mkdir"
+        };
+
+        foreach (var kw in writeKeywords)
+        {
+            if (raw.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        // 白名单放行动词（只读安全特征）
+        var readPrefixes = new[]
+        {
+            "get", "list", "search", "query", "read", "fetch", "describe", "find",
+            "check", "ping", "count", "discover", "compare", "trace", "view",
+            "inspect", "status", "info", "overview", "doc", "skill"
+        };
+
+        // 剥离可能的服务名前缀（如 "mcp__UBS-FULL__"、"jira_" 等）
+        var bare = raw;
+        var lastUnderscore = raw.LastIndexOf('_');
+        if (lastUnderscore > 0 && lastUnderscore < raw.Length - 1)
+        {
+            // 例如 jira_get_issue -> get_issue
+            var candidate = raw.Substring(raw.IndexOf('_') + 1);
+            if (readPrefixes.Any(p => candidate.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return readPrefixes.Any(p => bare.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>解析 delegate_task 可选工具白名单。返回 null = 未提供（不限工具）；空列表 = 明确"无工具"；非空 = 白名单</summary>
     private static List<string>? ParseToolAllowlist(string? args)

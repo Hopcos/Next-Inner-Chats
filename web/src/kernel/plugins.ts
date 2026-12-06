@@ -1,7 +1,7 @@
 import { reactive, watch } from 'vue'
 import { Service, Context } from 'cordis'
 import { ElMessage } from 'element-plus'
-import { http, streamPost, tokenStore, translateError } from '@/api/http'
+import { http, streamGet, streamPost, tokenStore, translateError } from '@/api/http'
 import { i18n } from '@/i18n'
 import type {
   AgentEventDto,
@@ -483,13 +483,33 @@ export class SessionService extends Service {
     return this.state.sessions.find((s) => s.id === this.state.currentId)
   }
 
+  /**
+   * 会话深链接：/?session=<id> 直接打开该会话（外部 Agent 委派后把链接给人看）。
+   * 会话不存在或不属于当前账号时静默忽略（后端已按账号过滤）；处理后清掉 query 保持 URL 干净。
+   */
+  private applyDeepLink(): boolean {
+    try {
+      const url = new URL(window.location.href)
+      const sid = url.searchParams.get('session')
+      if (!sid) return false
+      const found = this.state.sessions.find((s) => s.id.toLowerCase() === sid.toLowerCase())
+      if (!found) return false
+      this.select(found.id)
+      url.searchParams.delete('session')
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   async loadAll() {
     // 幂等重入：并发/重复调用都真实执行（fetch 幂等），不做 loading 去重，
     // 避免“某次调用被跳过”导致侧栏永不出现
     this.state.loading = true
     try {
       this.state.sessions = await http.get<ChatSessionDto[]>('/api/chat/sessions')
-      if (!this.state.currentId && this.state.sessions.length > 0) {
+      if (!this.applyDeepLink() && !this.state.currentId && this.state.sessions.length > 0) {
         this.select(this.state.sessions[0].id)
       }
     } catch (err) {
@@ -498,7 +518,7 @@ export class SessionService extends Service {
       await new Promise((r) => setTimeout(r, 900))
       try {
         this.state.sessions = await http.get<ChatSessionDto[]>('/api/chat/sessions')
-        if (!this.state.currentId && this.state.sessions.length > 0) {
+        if (!this.applyDeepLink() && !this.state.currentId && this.state.sessions.length > 0) {
           this.select(this.state.sessions[0].id)
         }
       } catch (err2) {
@@ -616,6 +636,8 @@ export class ChatService extends Service {
   private controllers = new Map<string, AbortController>()
   private historyLoaded = new Set<string>()
   private olderLoading = new Set<string>()
+  /** 正在附着后台运行的会话（防止并发重复附着） */
+  private attaching = new Set<string>()
   /** 会话话题懒加载去重（并发请求共享同一 Promise；失败不缓存，允许重试） */
   private topicPromises = new Map<string, Promise<{ id: string; title: string }[]>>()
 
@@ -643,12 +665,93 @@ export class ChatService extends Service {
       if (id && !this.historyLoaded.has(id)) {
         void this.loadHistory(id)
       }
+      // 切到某会话时尝试附着后台运行（有运行则接上实时流，无运行则静默返回）
+      if (id) void this.attach(id)
     })
   }
 
   messagesOf(sessionId: string | null): UiMessage[] {
     if (!sessionId) return []
     return this.state.messages[sessionId] ?? []
+  }
+
+  /**
+   * 附着一个后台运行（NC-5）：网页打开会话时若发现服务端有运行中的任务，
+   * 就接上它的 SSE（先回放已产生的事件，再继续实时），实现"逐字实时看到进展"。
+   * 注意：用户消息在运行开始时就已落库，这里**只**建立 pending 助手消息，不新建用户气泡。
+   */
+  async attach(sid: string): Promise<void> {
+    // 本页已有本地流（自己刚发的提问）→ 不重复附着
+    if (this.controllers.has(sid)) return
+    if (this.attaching.has(sid)) return
+    this.attaching.add(sid)
+
+    let snap: {
+      active?: boolean
+      runId?: string | null
+      clientMessageId?: string | null
+      lastSeq?: number
+      replayable?: boolean
+    } | null = null
+    try {
+      snap = await http.get(`/api/chat/sessions/${sid}/run`)
+    } catch {
+      this.attaching.delete(sid)
+      return
+    }
+    if (!snap?.active) {
+      this.attaching.delete(sid)
+      return
+    }
+
+    // 历史基线（含已落库的 user 消息）；未加载时才真正请求
+    await this.loadHistory(sid)
+
+    const list = this.messagesOf(sid)
+    const clientMessageId = snap.clientMessageId ?? undefined
+    let existing = clientMessageId
+      ? list.find((m) => m.role === 'assistant' && m.clientMessageId === clientMessageId)
+      : undefined
+    if (!existing) {
+      const fresh = emptyAssistant()
+      fresh.clientMessageId = clientMessageId
+      list.push(fresh)
+      existing = list[list.length - 1] as UiMessage
+    }
+    const pending = existing
+    const controller = new AbortController()
+    this.controllers.set(sid, controller)
+    this.markStreaming(sid, true)
+    this.state.activeMessageId = pending.id
+    this.attaching.delete(sid)
+
+    const onEvent = (ev: Record<string, unknown>) => this.applyEvent(sid, pending, ev as unknown as AgentEventDto)
+    try {
+      await streamGet(`/api/chat/sessions/${sid}/stream?after=0`, onEvent, controller.signal)
+      if (pending.status === 'sending') pending.status = 'complete'
+    } catch (err) {
+      const name = (err as { name?: string })?.name
+      if (name !== 'AbortError') {
+        const e = err as { code?: string; message?: string }
+        // 运行恰好在查询与订阅之间结束 / 缓冲超限 → 回退为重新拉历史
+        if (e.code === 'RUN_NOT_FOUND' || e.code === 'RUN_NOT_REPLAYABLE') {
+          this.historyLoaded.delete(sid)
+        } else {
+          pending.status = 'failed'
+          ;(this.ctx.get('notify') as NotifyService).error(translateError(e.code, e.message ?? ''), e.code)
+        }
+      }
+    } finally {
+      this.markStreaming(sid, false)
+      this.controllers.delete(sid)
+      this.state.activeMessageId = null
+      pending.live = false
+      const sessionService2 = this.ctx.get('session') as SessionService
+      if (sessionService2.state.currentId === sid) {
+        this.historyLoaded.delete(sid)
+        void this.loadHistory(sid)
+      }
+    }
   }
 
   async loadHistory(sessionId: string) {
@@ -1472,12 +1575,16 @@ export class ChatService extends Service {
     this.controllers.get(session.id)?.abort()
   }
 
-  /** 用户决策：批准/拒绝工具调用 */
+  /** 用户决策：批准/拒绝工具调用（走用户侧端点：普通用户也能决策，管理员同样可用） */
   async decideApproval(approvalId: string, decision: ApprovalDecision, reason?: string) {
-    await http.post(`/api/admin/approvals/${approvalId}/decide`, {
+    const res = await http.post<{ ok?: boolean; applied?: boolean }>(`/api/me/approvals/${approvalId}/decide`, {
       approved: decision === 'Approved',
       reason: reason ?? null,
     })
+    // applied=false：库里已记录决策，但没有等待中的运行（运行已结束/重启）→ 提示用户
+    if (res && res.applied === false) {
+      ;(this.ctx.get('notify') as NotifyService).warning(translateError('APPROVAL_NO_RUN', ''))
+    }
     if (this.state.pendingApproval?.approvalId === approvalId) this.state.pendingApproval = null
     // 更新本地卡片状态
     for (const list of Object.values(this.state.messages)) {

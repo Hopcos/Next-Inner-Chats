@@ -165,49 +165,35 @@ export const http = {
   delete: <T = unknown>(path: string, options?: RequestInit) => request<T>(path, { method: 'DELETE', ...options }),
 }
 
-/** 流式 POST（SSE）：读取 data: 行并回调解析后的 JSON 对象；401 自动刷新后重放一次 */
-export async function streamPost(
-  path: string,
-  body: unknown,
+/** 把一个非 2xx 的流式响应转成 ApiError */
+async function throwStreamError(res: Response): Promise<never> {
+  let code = 'STREAM_ERROR'
+  let message = translateError(code, i18n.global.t('err.STREAM_ERROR'))
+  try {
+    const err = (await res.json()) as Partial<ApiError>
+    if (err.code || err.message) {
+      code = err.code ?? code
+      message = err.message ? translateError(err.code, err.message) : message
+    }
+  } catch {
+    /* 忽略 */
+  }
+  if (res.status === 401) expireSession()
+  throw { code, message } as ApiError
+}
+
+/**
+ * 读取 SSE 响应：只解析 `data:` 行（忽略 `id:` / `event:` / `: ping` 注释），逐条回调 JSON。
+ * streamPost（POST）与 streamGet（附着/续订）共用。
+ */
+async function readSse(
+  res: Response,
   onEvent: (data: Record<string, unknown>) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const attempt = async (): Promise<Response> => {
-    const token = tokenStore.get()
-    return fetch(path, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Lang': getLang(),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal,
-    })
-  }
+  if (!res.ok || !res.body) await throwStreamError(res)
 
-  let res = await attempt()
-  if (res.status === 401 && (await refreshTokens())) {
-    res = await attempt()
-  }
-
-  if (!res.ok || !res.body) {
-    let code = 'STREAM_ERROR'
-    let message = translateError(code, i18n.global.t('err.STREAM_ERROR'))
-    try {
-      const err = (await res.json()) as Partial<ApiError>
-      if (err.code || err.message) {
-        code = err.code ?? code
-        message = err.message ? translateError(err.code, err.message) : message
-      }
-    } catch {
-      /* 忽略 */
-    }
-    if (res.status === 401) expireSession()
-    throw { code, message } as ApiError
-  }
-
-  const reader = res.body.getReader()
+  const reader = res.body!.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
 
@@ -254,4 +240,61 @@ export async function streamPost(
       signal.removeEventListener('abort', onAbort)
     }
   }
+}
+
+/** 流式 POST（SSE）：读取 data: 行并回调解析后的 JSON 对象；401 自动刷新后重放一次 */
+export async function streamPost(
+  path: string,
+  body: unknown,
+  onEvent: (data: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const attempt = async (): Promise<Response> => {
+    const token = tokenStore.get()
+    return fetch(path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Lang': getLang(),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+  }
+
+  let res = await attempt()
+  if (res.status === 401 && (await refreshTokens())) {
+    res = await attempt()
+  }
+  await readSse(res, onEvent, signal)
+}
+
+/**
+ * 流式 GET（SSE）：用于附着到后台运行（先回放缓冲，再接着实时）。
+ * 401 同样自动刷新后重放一次。
+ */
+export async function streamGet(
+  path: string,
+  onEvent: (data: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const attempt = async (): Promise<Response> => {
+    const token = tokenStore.get()
+    return fetch(path, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        'X-Lang': getLang(),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      signal,
+    })
+  }
+
+  let res = await attempt()
+  if (res.status === 401 && (await refreshTokens())) {
+    res = await attempt()
+  }
+  await readSse(res, onEvent, signal)
 }

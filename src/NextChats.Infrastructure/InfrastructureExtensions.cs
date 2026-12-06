@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using NextChats.Core.Abstractions;
+using NextChats.Core.Configuration;
 using NextChats.Core.Services;
 using NextChats.Infrastructure.Data;
 using NextChats.Infrastructure.Services;
@@ -57,6 +58,15 @@ public static class InfrastructureExtensions
         services.AddSingleton<IWorkspaceSandbox, WorkspaceSandbox>();
         services.AddSingleton<IAgentLoopEngine, AgentLoopEngine>();
         services.AddSingleton<IChatOrchestrator, ChatOrchestrator>();
+        // 运行中心（脱离 HTTP 连接独立运行 + 按序号附着续订）与用户级事件总线
+        services.AddSingleton<IUserEventBus, UserEventBus>();
+        services.AddSingleton<IRunHub, RunHub>();
+        services.AddSingleton<IA2ATaskStore>(sp => sp.GetRequiredService<NextChatsStore>());
+        services.AddSingleton<IA2AArtifactStore, A2AArtifactStore>();
+        services.AddSingleton<A2ATaskCoordinator>();
+        services.AddSingleton<IRunObserverRegistry, RunObserverRegistry>();
+        services.Configure<A2AOptions>(configuration.GetSection("A2A"));
+        services.Configure<RunOptions>(configuration.GetSection("Chat"));
         // 团队协作编排（独立于普通聊天；配置 + 责任-建议-评估迭代）
         services.AddSingleton<ITeamOrchestrator, TeamOrchestrator>();
         services.AddSingleton<TeamToolExecutor>(); // 团队版统一工具执行器（MCP/技能/工作空间/内置，与普通聊天同口径）
@@ -230,6 +240,31 @@ public static class InfrastructureExtensions
                 );
                 CREATE UNIQUE INDEX "IX_UserRefreshTokens_TokenHash" ON "UserRefreshTokens" ("TokenHash");
                 CREATE INDEX "IX_UserRefreshTokens_UserId_ExpiresAt" ON "UserRefreshTokens" ("UserId", "ExpiresAt");
+                """);
+            // 刷新令牌所属客户端（web / assistant …）：登录只撤销同一 client 的旧令牌，存量行归为 web
+            await AddColumnIfMissingAsync(conn, "UserRefreshTokens", "Client", "TEXT NOT NULL DEFAULT 'web'");
+            // ---------- A2A 任务（v1.0 门面持久化：taskId = runId，contextId = sessionId） ----------
+            await AddTableIfMissingAsync(conn, "A2ATasks", """
+                CREATE TABLE "A2ATasks" (
+                    "Id" TEXT NOT NULL CONSTRAINT "PK_A2ATasks" PRIMARY KEY,
+                    "UserId" TEXT NOT NULL,
+                    "ContextId" TEXT NOT NULL,
+                    "State" TEXT NOT NULL,
+                    "Code" TEXT,
+                    "StatusMessage" TEXT,
+                    "MessageId" TEXT,
+                    "ClientMessageId" TEXT,
+                    "CancelRequested" INTEGER NOT NULL DEFAULT 0,
+                    "StatusTimestamp" TEXT NOT NULL,
+                    "CreatedAt" TEXT NOT NULL,
+                    "UpdatedAt" TEXT NOT NULL,
+                    "ExpiresAt" TEXT NOT NULL,
+                    "ArtifactText" TEXT,
+                    "ArtifactPath" TEXT,
+                    "ArtifactLength" INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX "IX_A2ATasks_UserId_StatusTimestamp" ON "A2ATasks" ("UserId", "StatusTimestamp");
+                CREATE INDEX "IX_A2ATasks_UserId_State" ON "A2ATasks" ("UserId", "State");
                 """);
             // ---------- 沉浸式工具栏（工具注册 + 角色绑定） ----------
             await AddTableIfMissingAsync(conn, "AppTools", """

@@ -14,7 +14,7 @@ namespace NextChats.Api.Controllers;
 [Route("api/chat")]
 public sealed class ChatController(
     IChatStore chat,
-    IChatOrchestrator orchestrator,
+    IRunHub runHub,
     ISessionCancellationRegistry cancellations,
     NextChats.Core.Abstractions.IConfigStore config,
     IAuditLogger audit,
@@ -69,7 +69,8 @@ public sealed class ChatController(
         List<ImageInput>? Images,
         bool? ThinkingEnabled,
         string? ThinkingEffort,
-        Guid? RegenerateFromMessageId = null);
+        Guid? RegenerateFromMessageId = null,
+        int? ApprovalTimeoutSeconds = null);
 
     // ---------------- 视觉能力判断（模型视觉 ∨ MCP 视觉） ----------------
 
@@ -352,10 +353,7 @@ public sealed class ChatController(
             return;
         }
 
-        Response.Headers.Append("Cache-Control", "no-cache");
-        Response.Headers.Append("Connection", "keep-alive");
-        Response.Headers.Append("X-Accel-Buffering", "no");
-        Response.ContentType = "text/event-stream; charset=utf-8";
+        SetSseHeaders();
 
         // 图片落盘 + 生成附件 JSON（随用户消息持久化，刷新/切会话后仍能展示）；失败不阻塞对话
         var attachmentsJson = PersistAttachments(request.Images);
@@ -382,36 +380,126 @@ public sealed class ChatController(
             RegenerateFromMessageId = request.RegenerateFromMessageId,
             Lang = Lang,
             AttachmentsJson = attachmentsJson,
+            // 审批等待时长按请求指定（服务端夹在 30–900 秒；不传则用全局默认，浏览器行为不变）
+            ApprovalTimeoutSeconds = request.ApprovalTimeoutSeconds is { } ats ? Math.Clamp(ats, 30, 900) : null,
         };
 
+        // ---------- 运行中心：运行脱离本连接独立进行，本请求只是第一个订阅者 ----------
+        // 对外表现与旧版完全一致（同样的 SSE 载荷与 end 帧），只是断线不再中止运行。
+        var start = runHub.StartOrJoin(req);
+        if (start.Status == RunStartStatus.LimitExceeded)
+        {
+            await WriteSse(AgentEvent.Error("RUN_LIMIT", Texts.Get("RUN_LIMIT", Lang), ""));
+            await WriteSse(new { kind = "end" });
+            return;
+        }
+
+        var run = start.RunId;
+        Response.Headers["X-Run-Id"] = run.ToString();
+        await PumpRunAsync(req.UserId, req.SessionId, after: 0);
+    }
+
+    /// <summary>运行状态：无运行 → active=false（保留期内附带最近一次运行摘要）</summary>
+    [HttpGet("sessions/{sessionId:guid}/run")]
+    public async Task<IActionResult> RunState(Guid sessionId)
+    {
+        var session = await chat.GetSessionAsync(UserId, sessionId, HttpContext.RequestAborted);
+        if (session is null) return NotFound(Err("SESSION_NOT_FOUND"));
+
+        var snapshot = runHub.GetRun(UserId, sessionId);
+        return Ok(snapshot ?? new RunSnapshot(false, null, null, "none", null, 0, true, null, null));
+    }
+
+    /// <summary>
+    /// 附着/续订运行事件流：先回放 Seq &gt; after 的缓冲，再推送实时事件直到 end。
+    /// 支持 Last-Event-ID 请求头（SSE 标准续订）；空闲每 15s 写一行 `: ping` 注释保活。
+    /// </summary>
+    [HttpGet("sessions/{sessionId:guid}/stream")]
+    public async Task<IActionResult> AttachStream(Guid sessionId, [FromQuery] long after = 0)
+    {
+        var session = await chat.GetSessionAsync(UserId, sessionId, HttpContext.RequestAborted);
+        if (session is null) return NotFound(Err("SESSION_NOT_FOUND"));
+
+        var snapshot = runHub.GetRun(UserId, sessionId);
+        if (snapshot?.RunId is null) return NotFound(Err("RUN_NOT_FOUND"));
+
+        long afterSeq = after;
+        if (afterSeq <= 0 && long.TryParse(Request.Headers["Last-Event-ID"].ToString(), out var lastEventId))
+        {
+            afterSeq = lastEventId;
+        }
+        if (!snapshot.Replayable && afterSeq < snapshot.LastSeq)
+        {
+            return Conflict(Err("RUN_NOT_REPLAYABLE"));
+        }
+
+        SetSseHeaders();
+        Response.Headers["X-Run-Id"] = snapshot.RunId.Value.ToString();
+        await PumpRunAsync(UserId, sessionId, afterSeq);
+        return new EmptyResult();
+    }
+
+    /// <summary>订阅运行并逐帧写 SSE；客户端断开只结束本订阅，运行继续。</summary>
+    private async Task PumpRunAsync(Guid userId, Guid sessionId, long after)
+    {
         try
         {
-            await foreach (var ev in orchestrator.StreamAsync(req, HttpContext.RequestAborted))
+            await foreach (var frame in runHub.SubscribeAsync(userId, sessionId, after, HttpContext.RequestAborted))
             {
-                await WriteSse(ev);
+                await WriteFrame(frame);
             }
         }
         catch (OperationCanceledException)
         {
-            await WriteSse(AgentEvent.Error("INTERRUPTED", Texts.Get("INTERRUPTED", Lang), ""));
+            // 订阅者断开：运行在后台继续（结果仍会落库），这里不再写任何东西
+        }
+        catch (RunNotFoundException)
+        {
+            await WriteSse(AgentEvent.Error("RUN_NOT_FOUND", Texts.Get("RUN_NOT_FOUND", Lang), ""));
+        }
+        catch (RunNotReplayableException)
+        {
+            await WriteSse(AgentEvent.Error("RUN_NOT_REPLAYABLE", Texts.Get("RUN_NOT_REPLAYABLE", Lang), ""));
+            await WriteSse(new { kind = "end" });
         }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Chat stream 异常 TraceId={TraceId}", HttpContext.TraceIdentifier);
             await WriteSse(AgentEvent.Error("STREAM_ERROR", Texts.Get("STREAM_ERROR", Lang), ""));
-        }
-        finally
-        {
             await WriteSse(new { kind = "end" });
         }
+    }
+
+    private void SetSseHeaders()
+    {
+        Response.Headers.Append("Cache-Control", "no-cache");
+        Response.Headers.Append("Connection", "keep-alive");
+        Response.Headers.Append("X-Accel-Buffering", "no");
+        Response.ContentType = "text/event-stream; charset=utf-8";
+    }
+
+    /// <summary>写一帧：序号放在 SSE 的 id: 行（现有前端只读 data: 行，零影响）；保活写注释行。</summary>
+    private async Task WriteFrame(RunFrame frame)
+    {
+        if (frame.IsPing)
+        {
+            await Response.WriteAsync(": ping\n\n");
+            await Response.Body.FlushAsync();
+            return;
+        }
+        await Response.WriteAsync($"id: {frame.Seq}\ndata: {frame.Json}\n\n");
+        await Response.Body.FlushAsync();
     }
 
     /// <summary>中断按钮：LLM 推理过程中取消当前会话的推理</summary>
     [HttpPost("sessions/{sessionId:guid}/interrupt")]
     public IActionResult Interrupt(Guid sessionId)
     {
+        // 先让运行中心标记取消（终态仲裁 → interrupted，并携带 code=INTERRUPTED），
+        // 再走注册表令牌（AgentLoop 内部同链路）；两者都做，保证状态与事件一致。
+        var cancelledRun = runHub.RequestCancel(UserId, sessionId);
         var cancelled = cancellations.Cancel(UserId, sessionId);
-        return Ok(new { cancelled });
+        return Ok(new { cancelled = cancelled || cancelledRun, cancelRequested = cancelledRun });
     }
 
     private async Task WriteSse(object payload)

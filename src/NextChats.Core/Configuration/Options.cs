@@ -78,6 +78,27 @@ public sealed class LlmConcurrencyOptions
     public int MaxConcurrentStreams { get; set; } = 3;
 }
 
+/// <summary>
+/// 运行中心（RunHub）配置：让一次推理脱离发起它的 HTTP 连接独立运行，并支持任意客户端按序号附着/续订。
+/// </summary>
+public sealed class RunOptions
+{
+    /// <summary>单次运行时长上限（分钟）：超时按失败处理并落库已生成内容，避免断线后无限烧 token</summary>
+    public int MaxRunMinutes { get; set; } = 30;
+
+    /// <summary>运行结束后事件缓冲保留时长（分钟），供迟到的附着者回放</summary>
+    public int RunRetentionMinutes { get; set; } = 5;
+
+    /// <summary>单个运行的事件缓冲上限（MB）：超出后 Replayable=false（已连接的订阅者不受影响）</summary>
+    public int MaxBufferMegabytes { get; set; } = 8;
+
+    /// <summary>同一用户允许同时进行的运行数：超出返回 429 RUN_LIMIT</summary>
+    public int MaxConcurrentRunsPerUser { get; set; } = 8;
+
+    /// <summary>订阅端空闲保活间隔（秒）：期间无事件则写一行 SSE 注释 `: ping`</summary>
+    public int PingSeconds { get; set; } = 15;
+}
+
 /// <summary>内置工具（http_fetch 等）配置 —— HTTP 抓取默认仅放行白名单域名，防 SSRF</summary>
 public sealed class BuiltinToolOptions
 {
@@ -123,4 +144,26 @@ public sealed class SecurityOptions
 
     /// <summary>注入检测告警后是否仍放行（False = 拦截并提示，True = 放行但审计标记）</summary>
     public bool ProceedOnInjection { get; set; } = true;
+}
+
+/// <summary>A2A v1.0 ????(??????:Next-Chats ?? A2A server)</summary>
+public sealed class A2AOptions
+{
+    /// <summary>?????? A2A ??(????)</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>??????(?? + ???);??? GetTask/ListTasks ?????????? =3,?? 7</summary>
+    public int RetentionDays { get; set; } = 7;
+
+    /// <summary>???????(??,UTF-8);?????? Part + ??????? 64KB</summary>
+    public int InlineArtifactBytes { get; set; } = 65_536;
+
+    /// <summary>???????(????????)</summary>
+    public string ArtifactDirectory { get; set; } = "uploads/a2a";
+
+    /// <summary>?????????????????(?,?? 30�900)</summary>
+    public int DefaultApprovalTimeoutSeconds { get; set; } = 600;
+
+    /// <summary>SSE ????(?)</summary>
+    public int PingSeconds { get; set; } = 15;
 }

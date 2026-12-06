@@ -57,6 +57,12 @@ public class UserRefreshToken
     /// <summary>刷新令牌明文的 SHA-256 十六进制哈希（不存明文）</summary>
     [Required, MaxLength(64)] public string TokenHash { get; set; } = null!;
 
+    /// <summary>
+    /// 令牌所属客户端标识（如 web / assistant）：登录时可指定，仅撤销同一 client 的旧令牌，
+    /// 使浏览器与外部客户端（超级助手）共用同一账号时互不踢下线。存量数据默认 web。
+    /// </summary>
+    [Required, MaxLength(32)] public string Client { get; set; } = "web";
+
     public DateTimeOffset ExpiresAt { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

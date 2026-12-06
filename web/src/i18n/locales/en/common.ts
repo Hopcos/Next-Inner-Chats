@@ -57,6 +57,10 @@ export default {
     INTERNAL_ERROR: 'Internal server error',
     HTTP_ERROR: 'Request failed',
     STREAM_ERROR: 'Stream error',
+    RUN_NOT_FOUND: 'No active run for this session',
+    RUN_NOT_REPLAYABLE: 'This run buffer is full and cannot be replayed (history reloaded)',
+    RUN_LIMIT: 'Too many concurrent runs, please retry shortly',
+    APPROVAL_NO_RUN: 'The decision was recorded, but the run has already ended so it has no effect',
     UNKNOWN: 'An error occurred',
   },
 }

@@ -17,6 +17,7 @@ public sealed class NextChatsDbContext(DbContextOptions<NextChatsDbContext> opti
     public DbSet<ChatSession> ChatSessions => Set<ChatSession>();
     public DbSet<ChatMessage> ChatMessages => Set<ChatMessage>();
     public DbSet<ToolApproval> ToolApprovals => Set<ToolApproval>();
+    public DbSet<A2ATaskRecord> A2ATasks => Set<A2ATaskRecord>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<UserSetting> UserSettings => Set<UserSetting>();
 

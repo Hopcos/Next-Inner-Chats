@@ -11,7 +11,7 @@ namespace NextChats.Infrastructure.Data;
 /// 统一数据存储（单例）：基于 IDbContextFactory（EF Core 池化），内存缓存高频配置；
 /// 后续可平滑迁移到 Redis 缓存 + MySQL 实例（同一接口）。
 /// </summary>
-public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITeamStore
+public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITeamStore, IA2ATaskStore
 {
     private readonly IDbContextFactory<NextChatsDbContext> _db;
     private readonly ICacheService _cache;
@@ -630,6 +630,18 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
         return approval;
     }
 
+    public async Task<int> ExpirePendingApprovalsAsync(CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        return await db.ToolApprovals
+            .Where(a => a.Status == ApprovalStatus.Pending)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(a => a.Status, ApprovalStatus.Expired)
+                .SetProperty(a => a.DecidedAt, now)
+                .SetProperty(a => a.Reason, "expired on server restart"), ct);
+    }
+
     public async Task RecordUsageAsync(TokenUsageRecord record, CancellationToken ct = default)
     {
         await using var db = await _db.CreateDbContextAsync(ct);
@@ -1184,6 +1196,9 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
     // ================= 刷新令牌（refresh token） =================
 
     public async Task CreateRefreshTokenAsync(Guid userId, string tokenHash, DateTimeOffset expiresAt, CancellationToken ct = default)
+        => await CreateRefreshTokenForClientAsync(userId, tokenHash, expiresAt, "web", ct);
+
+    public async Task CreateRefreshTokenForClientAsync(Guid userId, string tokenHash, DateTimeOffset expiresAt, string client, CancellationToken ct = default)
     {
         await using var db = await _db.CreateDbContextAsync(ct);
         // 轻量清理：顺带删除已过期的旧令牌，避免表无限膨胀（now 参数化，SQLite 才能翻译比较）
@@ -1194,6 +1209,7 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
             UserId = userId,
             TokenHash = tokenHash,
             ExpiresAt = expiresAt,
+            Client = NormalizeClient(client),
         });
         await db.SaveChangesAsync(ct);
     }
@@ -1224,6 +1240,30 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
         return await db.UserRefreshTokens
             .Where(t => t.UserId == userId && t.RevokedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(t => t.RevokedAt, now), ct);
+    }
+
+    public async Task<int> RevokeRefreshTokensForUserClientAsync(Guid userId, string client, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var normalized = NormalizeClient(client);
+        return await db.UserRefreshTokens
+            .Where(t => t.UserId == userId && t.Client == normalized && t.RevokedAt == null)
+            .ExecuteUpdateAsync(s => s.SetProperty(t => t.RevokedAt, now), ct);
+    }
+
+    /// <summary>客户端标识归一化：空 → web；只允许 [a-z0-9_-]，最长 32（与登录参数校验同口径）</summary>
+    private static string NormalizeClient(string? client)
+    {
+        var c = (client ?? "").Trim().ToLowerInvariant();
+        if (c.Length == 0) return "web";
+        if (c.Length > 32) c = c[..32];
+        var sb = new System.Text.StringBuilder(c.Length);
+        foreach (var ch in c)
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') sb.Append(ch);
+        }
+        return sb.Length == 0 ? "web" : sb.ToString();
     }
 
     // ---------------- 沉浸式工具栏 ----------------
@@ -1329,6 +1369,166 @@ public sealed class NextChatsStore : IConfigStore, IChatStore, IAdminStore, ITea
     }
 
     // ---------------- 辅助 ----------------
+
+    // ---------------- A2A tasks (v1.0 facade persistence) ----------------
+
+    public async Task UpsertAsync(A2ATaskRecord record, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        // 懒清理：写入路径顺带删除过期任务，避免额外后台服务
+        await DeleteExpiredCoreAsync(db, DateTimeOffset.UtcNow, ct);
+        var existing = await db.A2ATasks.FirstOrDefaultAsync(t => t.Id == record.Id, ct);
+        if (existing is null)
+        {
+            db.A2ATasks.Add(record);
+        }
+        else
+        {
+            existing.State = record.State;
+            existing.Code = record.Code;
+            existing.StatusMessage = record.StatusMessage;
+            existing.MessageId = record.MessageId ?? existing.MessageId;
+            existing.CancelRequested = record.CancelRequested;
+            existing.StatusTimestamp = record.StatusTimestamp;
+            existing.UpdatedAt = record.UpdatedAt;
+            existing.ExpiresAt = record.ExpiresAt;
+            if (record.ArtifactText is not null) existing.ArtifactText = record.ArtifactText;
+            if (record.ArtifactPath is not null) existing.ArtifactPath = record.ArtifactPath;
+            if (record.ArtifactLength > 0) existing.ArtifactLength = record.ArtifactLength;
+        }
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<A2ATaskRecord?> GetAsync(Guid userId, Guid taskId, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        return await db.A2ATasks.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == taskId && t.UserId == userId && t.ExpiresAt > now, ct);
+    }
+
+    public async Task<A2ATaskPage> ListAsync(
+        Guid userId, Guid? contextId, string? state, DateTimeOffset? statusTimestampAfter,
+        int pageSize, string? pageToken, bool includeArtifacts, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var size = Math.Clamp(pageSize, 1, 100);
+
+        var query = db.A2ATasks.AsNoTracking()
+            .Where(t => t.UserId == userId && t.ExpiresAt > now);
+        if (contextId.HasValue) query = query.Where(t => t.ContextId == contextId.Value);
+        if (!string.IsNullOrWhiteSpace(state)) query = query.Where(t => t.State == state);
+        if (statusTimestampAfter.HasValue) query = query.Where(t => t.StatusTimestamp >= statusTimestampAfter.Value);
+
+        var total = await query.CountAsync(ct);
+
+        // keyset 游标：(StatusTimestamp, Id) 升序；令牌 = base64url("ticks|guid")
+        if (!string.IsNullOrWhiteSpace(pageToken) && TryDecodeCursor(pageToken!, out var cursorTs, out var cursorId))
+        {
+            query = query.Where(t => t.StatusTimestamp > cursorTs
+                || (t.StatusTimestamp == cursorTs && t.Id.CompareTo(cursorId) > 0));
+        }
+
+        var rows = await query
+            .OrderBy(t => t.StatusTimestamp).ThenBy(t => t.Id)
+            .Take(size + 1)
+            .ToListAsync(ct);
+
+        var hasMore = rows.Count > size;
+        if (hasMore) rows.RemoveAt(rows.Count - 1);
+        if (!includeArtifacts)
+        {
+            foreach (var r in rows) r.ArtifactText = null;
+        }
+
+        var next = hasMore && rows.Count > 0
+            ? EncodeCursor(rows[^1].StatusTimestamp, rows[^1].Id)
+            : string.Empty;
+
+        return new A2ATaskPage(rows, next, size, total);
+    }
+
+    public async Task<int> DeleteExpiredAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        return await DeleteExpiredCoreAsync(db, now, ct);
+    }
+
+    public async Task<int> FailNonTerminalAsync(string code, string message, CancellationToken ct = default)
+    {
+        await using var db = await _db.CreateDbContextAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var alive = await db.A2ATasks
+            .Where(t => t.State == "TASK_STATE_WORKING" || t.State == "TASK_STATE_INPUT_REQUIRED" || t.State == "TASK_STATE_SUBMITTED")
+            .ToListAsync(ct);
+        if (alive.Count == 0) return 0;
+        foreach (var t in alive)
+        {
+            t.State = "TASK_STATE_FAILED";
+            t.Code = code;
+            t.StatusMessage = message;
+            t.StatusTimestamp = now;
+            t.UpdatedAt = now;
+        }
+        await db.SaveChangesAsync(ct);
+        return alive.Count;
+    }
+
+    private static async Task<int> DeleteExpiredCoreAsync(NextChatsDbContext db, DateTimeOffset now, CancellationToken ct)
+    {
+        var expired = await db.A2ATasks.Where(t => t.ExpiresAt <= now).ToListAsync(ct);
+        if (expired.Count == 0) return 0;
+        db.A2ATasks.RemoveRange(expired);
+        await db.SaveChangesAsync(ct);
+        foreach (var r in expired)
+        {
+            if (string.IsNullOrWhiteSpace(r.ArtifactPath)) continue;
+            try
+            {
+                if (System.IO.File.Exists(r.ArtifactPath)) System.IO.File.Delete(r.ArtifactPath);
+            }
+            catch (IOException)
+            {
+                // 文件被占用：留待下次清理
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 忽略
+            }
+        }
+        return expired.Count;
+    }
+
+    private static string EncodeCursor(DateTimeOffset ts, Guid id)
+        => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{ts.UtcTicks}|{id}"))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static bool TryDecodeCursor(string token, out DateTimeOffset ts, out Guid id)
+    {
+        ts = default;
+        id = default;
+        try
+        {
+            var s = token.Replace('-', '+').Replace('_', '/');
+            switch (s.Length % 4)
+            {
+                case 2: s += "=="; break;
+                case 3: s += "="; break;
+            }
+            var raw = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(s));
+            var parts = raw.Split('|');
+            if (parts.Length != 2) return false;
+            if (!long.TryParse(parts[0], out var ticks)) return false;
+            if (!Guid.TryParse(parts[1], out id)) return false;
+            ts = new DateTimeOffset(ticks, TimeSpan.Zero);
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
 
     private async Task<T?> GetAsync<T>(Func<NextChatsDbContext, Task<T?>> query) where T : class
     {

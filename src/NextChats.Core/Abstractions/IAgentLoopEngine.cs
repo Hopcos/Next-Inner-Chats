@@ -72,4 +72,10 @@ public sealed record AgentRunRequest
     /// 首轮直接进入决策/执行阶段而不等待模型决策；其余轮次照常由模型决定。
     /// </summary>
     public IReadOnlyList<NextChats.Core.Clients.LlmToolCall>? PrecomputedToolCalls { get; init; }
+
+    /// <summary>
+    /// 审批等待时长（秒）：0 = 使用全局 Policy:ApprovalTimeoutSeconds。
+    /// 由调用方（ChatOrchestrator，源头是 POST /api/chat/stream 的可选字段）夹在 30–900 后传入。
+    /// </summary>
+    public int ApprovalTimeoutSeconds { get; init; }
 }

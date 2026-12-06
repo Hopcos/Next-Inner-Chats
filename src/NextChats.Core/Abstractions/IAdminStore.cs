@@ -110,8 +110,11 @@ public interface IAdminStore
     Task DeleteInternalAuthProviderAsync(Guid id, CancellationToken ct = default);
 
     // ---------- 刷新令牌（refresh token：存哈希 / 轮换 / 禁用撤销） ----------
-    /// <summary>登记新刷新令牌（创建前顺手清理该用户已过期的令牌）</summary>
+    /// <summary>登记新刷新令牌（创建前顺手清理该用户已过期的令牌）；client 缺省 web</summary>
     Task CreateRefreshTokenAsync(Guid userId, string tokenHash, DateTimeOffset expiresAt, CancellationToken ct = default);
+
+    /// <summary>登记新刷新令牌并记录所属客户端（web / assistant …）</summary>
+    Task CreateRefreshTokenForClientAsync(Guid userId, string tokenHash, DateTimeOffset expiresAt, string client, CancellationToken ct = default);
 
     /// <summary>按 SHA-256 哈希取刷新令牌（含用户与其当前角色，供重签 access）</summary>
     Task<UserRefreshToken?> GetRefreshTokenAsync(string tokenHash, CancellationToken ct = default);
@@ -121,6 +124,9 @@ public interface IAdminStore
 
     /// <summary>撤销某用户的全部未撤销刷新令牌（用户被禁用时调用）</summary>
     Task<int> RevokeRefreshTokensForUserAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>只撤销某用户指定 client 的未撤销刷新令牌（登录时调用：不同客户端互不踢下线）</summary>
+    Task<int> RevokeRefreshTokensForUserClientAsync(Guid userId, string client, CancellationToken ct = default);
 
     // ---------- 沉浸式工具栏（管理端维护 + 用户可用列表） ----------
     Task<IReadOnlyList<AppTool>> ListToolsAsync(CancellationToken ct = default);

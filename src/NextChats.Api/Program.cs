@@ -105,6 +105,39 @@ Directory.CreateDirectory(Path.Combine(app.Environment.ContentRootPath, "data"))
 await app.Services.InitializeDatabaseAsync();
 await app.Services.SeedAsync(app.Logger);
 
+// ================= 启动清理：遗留 Pending 审批 =================
+// 审批等待者存在进程内存（ApprovalCoordinator），进程重启后没有人再等待。
+// 若不清理，库里会留下“待审批但无人等”的幽灵项（助手/用户点了批准也不会生效）。
+try
+{
+    var chatStore = app.Services.GetRequiredService<NextChats.Core.Abstractions.IChatStore>();
+    var expiredApprovals = await chatStore.ExpirePendingApprovalsAsync();
+    if (expiredApprovals > 0)
+    {
+        app.Logger.LogWarning("启动清理：{Count} 条遗留 Pending 审批已置为 Expired", expiredApprovals);
+    }
+}
+catch (Exception ex)
+{
+    app.Logger.LogError(ex, "启动清理遗留审批失败（不影响启动）");
+}
+
+// ================= 启动清理：未完成的 A2A 任务 =================
+// 运行中心是进程内存态：重启会丢掉在途运行。若不清理，委派方会看到永远 WORKING 的僵尸任务。
+try
+{
+    var a2aStore = app.Services.GetRequiredService<NextChats.Core.Abstractions.IA2ATaskStore>();
+    var failed = await a2aStore.FailNonTerminalAsync("SERVICE_RESTART", "服务重启，任务未能继续；请重新委派");
+    if (failed > 0)
+    {
+        app.Logger.LogWarning("启动清理：{Count} 条未完成 A2A 任务已置为 FAILED(SERVICE_RESTART)", failed);
+    }
+}
+catch (Exception ex)
+{
+    app.Logger.LogError(ex, "启动清理未完成 A2A 任务失败（不影响启动）");
+}
+
 app.UseMiddleware<NextChats.Api.Middleware.ApiErrorMiddleware>();
 app.UseSerilogRequestLogging(o =>
 {

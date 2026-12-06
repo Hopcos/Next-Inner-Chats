@@ -30,7 +30,8 @@ public sealed class AuthController(
     public sealed record LoginRequest(
         [property: JsonPropertyName("username")] string Username,
         [property: JsonPropertyName("password")] string Password,
-        [property: JsonPropertyName("authType")] string? AuthType = null);
+        [property: JsonPropertyName("authType")] string? AuthType = null,
+        [property: JsonPropertyName("client")] string? Client = null);
 
     public sealed record RefreshRequest(
         [property: JsonPropertyName("refreshToken")] string RefreshToken);
@@ -77,17 +78,20 @@ public sealed class AuthController(
         user.LastLoginAt = DateTimeOffset.UtcNow;
         await admin.UpdateUserAsync(user);
 
-        // 双 token：登录即撤销该用户旧的刷新令牌（旧会话无法再续期），随后签发新 refresh
-        await admin.RevokeRefreshTokensForUserAsync(user.Id);
+        // 双 token：登录即撤销**同一 client** 的旧刷新令牌（旧会话无法再续期），随后签发新 refresh。
+        // client 让浏览器与外部客户端（超级助手）共用同一账号时互不踢下线；缺省/非法值归一为 web（行为与旧版一致）。
+        var client = NormalizeClient(request.Client);
+        await admin.RevokeRefreshTokensForUserClientAsync(user.Id, client);
         var refreshToken = GenerateRefreshToken();
-        await admin.CreateRefreshTokenAsync(
+        await admin.CreateRefreshTokenForClientAsync(
             user.Id,
             Sha256Hex(refreshToken),
-            DateTimeOffset.UtcNow.AddDays(Math.Clamp(securityOptions.Value.JwtRefreshExpireDays, 1, 90)));
+            DateTimeOffset.UtcNow.AddDays(Math.Clamp(securityOptions.Value.JwtRefreshExpireDays, 1, 90)),
+            client);
 
         await audit.RecordAsync(AuditCategory.Auth, "LOGIN.SUCCESS", $"trc_{Guid.NewGuid():N}"[..24],
             user.Id, ip: HttpContext.Connection.RemoteIpAddress?.ToString(),
-            detail: new { username = user.Username, authType = user.AuthType });
+            detail: new { username = user.Username, authType = user.AuthType, client });
 
         logger.LogInformation("用户登录 {Username} uid={Uid} authType={AuthType}", user.Username, user.Id, user.AuthType);
         return Ok(new
@@ -162,13 +166,15 @@ public sealed class AuthController(
             return Unauthorized(Err(reason));
         }
 
-        // 轮换：旧令牌撤销并记录替换者 → 签发新 access + 新 refresh
+        // 轮换：旧令牌撤销并记录替换者 → 签发新 access + 新 refresh（新令牌继承旧令牌的 client）
         var newRefresh = GenerateRefreshToken();
+        var client = NormalizeClient(entity.Client);
         await admin.RevokeRefreshTokenAsync(Sha256Hex(request.RefreshToken), Sha256Hex(newRefresh));
-        await admin.CreateRefreshTokenAsync(
+        await admin.CreateRefreshTokenForClientAsync(
             entity.UserId,
             Sha256Hex(newRefresh),
-            DateTimeOffset.UtcNow.AddDays(Math.Clamp(securityOptions.Value.JwtRefreshExpireDays, 1, 90)));
+            DateTimeOffset.UtcNow.AddDays(Math.Clamp(securityOptions.Value.JwtRefreshExpireDays, 1, 90)),
+            client);
 
         var roles = entity.User.Roles.Select(r => r.Code).ToArray();
         var token = JwtTokenFactory.Issue(securityOptions.Value, entity.User.Id, entity.User.Username,
@@ -176,7 +182,7 @@ public sealed class AuthController(
 
         await audit.RecordAsync(AuditCategory.Auth, "REFRESH.SUCCESS", trace,
             entity.UserId, ip: HttpContext.Connection.RemoteIpAddress?.ToString(),
-            detail: new { username = entity.User.Username });
+            detail: new { username = entity.User.Username, client });
 
         logger.LogInformation("刷新令牌续期 {Username} uid={Uid}", entity.User.Username, entity.User.Id);
         return Ok(new
@@ -187,16 +193,53 @@ public sealed class AuthController(
         });
     }
 
-    /// <summary>登出：撤销该用户全部有效刷新令牌（access 到期即彻底失效）</summary>
+    /// <summary>
+    /// 登出：带 refreshToken 时只撤销**该令牌所属 client** 的有效刷新令牌（不影响其它客户端）；
+    /// 未带时保持旧行为——撤销该用户全部有效刷新令牌。
+    /// </summary>
     [Authorize]
     [HttpPost("logout")]
     public async Task<IActionResult> Logout([FromBody] LogoutRequest request)
     {
-        var revoked = await admin.RevokeRefreshTokensForUserAsync(UserId);
+        int revoked;
+        string? client = null;
+        if (!string.IsNullOrWhiteSpace(request.RefreshToken))
+        {
+            var entity = await admin.GetRefreshTokenAsync(Sha256Hex(request.RefreshToken!));
+            // 只处理属于调用者的令牌；未知/他人令牌按“未指定 client”处理（保持旧语义：撤销全部）
+            if (entity is not null && entity.UserId == UserId)
+            {
+                client = NormalizeClient(entity.Client);
+                revoked = await admin.RevokeRefreshTokensForUserClientAsync(UserId, client);
+            }
+            else
+            {
+                revoked = await admin.RevokeRefreshTokensForUserAsync(UserId);
+            }
+        }
+        else
+        {
+            revoked = await admin.RevokeRefreshTokensForUserAsync(UserId);
+        }
+
         await audit.RecordAsync(AuditCategory.Auth, "LOGOUT", $"trc_{Guid.NewGuid():N}"[..24],
             UserId, ip: HttpContext.Connection.RemoteIpAddress?.ToString(),
-            detail: new { revoked });
+            detail: new { revoked, client });
         return NoContent();
+    }
+
+    /// <summary>客户端标识归一化：空/非法 → web（仅允许 [a-z0-9_-]，最长 32）</summary>
+    private static string NormalizeClient(string? raw)
+    {
+        var c = (raw ?? "").Trim().ToLowerInvariant();
+        if (c.Length == 0) return "web";
+        if (c.Length > 32) c = c[..32];
+        var sb = new System.Text.StringBuilder(c.Length);
+        foreach (var ch in c)
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') sb.Append(ch);
+        }
+        return sb.Length == 0 ? "web" : sb.ToString();
     }
 
     /// <summary>登录页可选的鉴权方式（default + 已启用的内部鉴权）</summary>
