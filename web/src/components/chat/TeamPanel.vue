@@ -34,7 +34,8 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   const tok = tokens[idx]
   const info = (tok.info ?? '').trim().toLowerCase()
   if (info === 'mermaid' || info.startsWith('mermaid ')) {
-    return `<pre class="mermaid">${md.utils.escapeHtml(tok.content)}</pre>\n`
+    const rawB64 = btoa(unescape(encodeURIComponent(tok.content)))
+    return `<pre class="mermaid" data-raw="${rawB64}">${md.utils.escapeHtml(tok.content)}</pre>\n`
   }
   const lang = (tok.info ?? '').trim().split(/\s+/)[0].toLowerCase()
   const safeLang = lang.replace(/[^\w-]/g, '')

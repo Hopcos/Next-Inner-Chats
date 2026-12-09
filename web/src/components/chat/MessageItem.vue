@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import MarkdownIt from 'markdown-it'
 import mermaid from 'mermaid'
@@ -78,6 +78,138 @@ interface MermaidView {
   source: string
 }
 const mermaidViews = new Map<HTMLDivElement, MermaidView>()
+
+/** Mermaid 全屏查看器状态 */
+const mermaidViewerOpen = ref(false)
+const mermaidViewerSvgHtml = ref('')
+const mermaidViewerScale = ref(1)
+const mermaidViewerTx = ref(0)
+const mermaidViewerTy = ref(0)
+const mermaidViewerDragging = ref(false)
+const mermaidViewerStart = { x: 0, y: 0 }
+/** 按视口等比适配后的图尺寸（px）：让全屏首屏即铺满可视区，而不是保持 mermaid 原始小尺寸 */
+const mermaidViewerFit = ref<{ w: number; h: number }>({ w: 0, h: 0 })
+
+/** 从 SVG 标记里取原始宽高（优先 viewBox，其次 width/height 属性） */
+function readSvgSize(svgHtml: string): { w: number; h: number } {
+  const vb = /viewBox="([^"]+)"/i.exec(svgHtml)
+  if (vb) {
+    const parts = vb[1].trim().split(/[\s,]+/).map(Number)
+    if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) return { w: parts[2], h: parts[3] }
+  }
+  const w = /\swidth="([\d.]+)"/i.exec(svgHtml)
+  const h = /\sheight="([\d.]+)"/i.exec(svgHtml)
+  if (w && h) return { w: Number(w[1]), h: Number(h[1]) }
+  return { w: 0, h: 0 }
+}
+
+/** 等比适配到 92% 视口宽 / 80% 视口高 */
+function fitMermaidViewer(svgHtml: string) {
+  const size = readSvgSize(svgHtml)
+  if (!size.w || !size.h) {
+    mermaidViewerFit.value = { w: 0, h: 0 }
+    return
+  }
+  const availW = Math.max(320, window.innerWidth * 0.92)
+  const availH = Math.max(240, window.innerHeight * 0.8)
+  const k = Math.min(availW / size.w, availH / size.h)
+  mermaidViewerFit.value = { w: Math.round(size.w * k), h: Math.round(size.h * k) }
+}
+
+/** mermaid 会在根 <svg> 上写死 style（如 max-width）/width/height；全屏时移除，交由容器尺寸控制 */
+function stripSvgRootSize(svgHtml: string): string {
+  return svgHtml
+    .replace(/(<svg\b[^>]*?)\sstyle="[^"]*"/i, '$1')
+    .replace(/(<svg\b[^>]*?)\swidth="[^"]*"/i, '$1')
+    .replace(/(<svg\b[^>]*?)\sheight="[^"]*"/i, '$1')
+}
+
+function openMermaidViewer(svgHtml: string) {
+  const cleaned = stripSvgRootSize(svgHtml)
+  mermaidViewerSvgHtml.value = cleaned
+  mermaidViewerScale.value = 1
+  mermaidViewerTx.value = 0
+  mermaidViewerTy.value = 0
+  mermaidViewerDragging.value = false
+  mermaidViewerMoved = false
+  fitMermaidViewer(cleaned)
+  mermaidViewerOpen.value = true
+}
+
+function closeMermaidViewer() {
+  mermaidViewerOpen.value = false
+}
+
+function zoomMermaidViewer(dir: number) {
+  mermaidViewerScale.value = Math.min(8, Math.max(0.1, mermaidViewerScale.value * (1 + dir * 0.2)))
+}
+
+function resetMermaidViewer() {
+  mermaidViewerScale.value = 1
+  mermaidViewerTx.value = 0
+  mermaidViewerTy.value = 0
+}
+
+function onMermaidViewerWheel(e: WheelEvent) {
+  zoomMermaidViewer(e.deltaY < 0 ? 1 : -1)
+}
+
+/** 拖拽位移超过该像素数后，抬起指针不再视为“点击背景关闭” */
+let mermaidViewerMoved = false
+const MERMAID_DRAG_CLICK_TOLERANCE = 4
+
+function onMermaidViewerPointerDown(e: PointerEvent) {
+  if ((e.target as HTMLElement).closest('.iv-toolbar')) return
+  mermaidViewerDragging.value = true
+  mermaidViewerMoved = false
+  mermaidViewerStart.x = e.clientX - mermaidViewerTx.value
+  mermaidViewerStart.y = e.clientY - mermaidViewerTy.value
+  ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
+}
+
+function onMermaidViewerPointerMove(e: PointerEvent) {
+  if (!mermaidViewerDragging.value) return
+  const nx = e.clientX - mermaidViewerStart.x
+  const ny = e.clientY - mermaidViewerStart.y
+  if (Math.abs(nx - mermaidViewerTx.value) > MERMAID_DRAG_CLICK_TOLERANCE || Math.abs(ny - mermaidViewerTy.value) > MERMAID_DRAG_CLICK_TOLERANCE) {
+    mermaidViewerMoved = true
+  }
+  mermaidViewerTx.value = nx
+  mermaidViewerTy.value = ny
+}
+
+function onMermaidViewerPointerUp(e: PointerEvent) {
+  if (!mermaidViewerDragging.value) return
+  mermaidViewerDragging.value = false
+  ;(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId)
+}
+
+/** 点击查看器背景（非拖拽、非图内区域）关闭浮层 */
+function onMermaidViewerClick(e: MouseEvent) {
+  if ((e.target as HTMLElement).closest('.iv-toolbar')) return
+  if (mermaidViewerMoved) return
+  const host = e.currentTarget as HTMLElement | null
+  const content = host?.querySelector<HTMLElement>('.mermaid-viewer-content')
+  const target = content?.querySelector('svg') ?? content
+  const box = target?.getBoundingClientRect()
+  // 点击落在图（或图容器）内部时不关闭，只有点到四周留白才关闭
+  if (box && e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) return
+  closeMermaidViewer()
+}
+
+/** ESC 关闭全屏查看器（仅在全屏浮层打开时生效） */
+function onMermaidViewerKeydown(e: KeyboardEvent) {
+  if (!mermaidViewerOpen.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    closeMermaidViewer()
+  }
+}
+
+/** 视口尺寸变化时重新等比适配（浮层打开期间） */
+function onMermaidViewerResize() {
+  if (mermaidViewerOpen.value && mermaidViewerSvgHtml.value) fitMermaidViewer(mermaidViewerSvgHtml.value)
+}
 const streamingNow = computed(() => props.message.status === 'sending')
 
 // 话题操作按钮：消息就绪（非流式）时显示 —— 提问（复制/删除）、回答（复制/重新生成/删除）
@@ -163,10 +295,10 @@ const showingThinking = computed(
 // 每 32ms 无条件采样一次内容并向前推进游标。因此无论后端/事件是逐块到达、
 // 一次性整批到达、还是组件挂载时内容已完整，都必然以“逐字输出”呈现；
 // 仅历史/重放消息（live=false）跳过打字机直接全量。
-const textShown = ref(0)
-const thinkShown = ref(0)
+const textShown = ref(props.message.live ? 0 : props.message.content.length)
+const thinkShown = ref(props.message.live ? 0 : props.message.reasoning.length)
 let revealTimer: number | undefined
-let revealSettled = false
+let revealSettled = !props.message.live
 
 const revealSpeed = 6 // 每 32ms 揭示 6 个字符（~190 字/秒）
 
@@ -185,8 +317,14 @@ function tick() {
 
 revealTimer = window.setInterval(tick, 32)
 
+// 全屏 Mermaid 查看器：ESC 关闭（常驻监听，内部仅在浮层打开时生效）
+window.addEventListener('keydown', onMermaidViewerKeydown)
+window.addEventListener('resize', onMermaidViewerResize)
+
 onUnmounted(() => {
   window.clearInterval(revealTimer)
+  window.removeEventListener('keydown', onMermaidViewerKeydown)
+  window.removeEventListener('resize', onMermaidViewerResize)
   loadedSrcs.value.forEach((u) => {
     if (u.startsWith('blob:')) URL.revokeObjectURL(u)
   })
@@ -260,7 +398,8 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   const tok = tokens[idx]
   const info = (tok.info ?? '').trim().toLowerCase()
   if (info === 'mermaid' || info.startsWith('mermaid ')) {
-    return `<pre class="mermaid">${md.utils.escapeHtml(tok.content)}</pre>\n`
+    const rawB64 = btoa(unescape(encodeURIComponent(tok.content)))
+    return `<pre class="mermaid" data-raw="${rawB64}">${md.utils.escapeHtml(tok.content)}</pre>\n`
   }
   // 代码块增强：语言高亮 + 顶栏（语言标签 / 格式化·复制按钮）
   const lang = (tok.info ?? '').trim().split(/\s+/)[0].toLowerCase()
@@ -282,8 +421,8 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
 
 mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose' })
 
-const mdHtml = ref('')
-const mdReady = ref(false) // 揭示完成、Markdown 已渲染
+const mdHtml = ref(!props.message.live && isAssistant.value && props.message.content ? md.render(props.message.content) : '')
+const mdReady = ref(!props.message.live) // 非 live 历史消息初始即为就绪态，跳过打字机与揭示延迟直接 Markdown
 const contentRef = ref<HTMLElement | null>(null)
 
 const shownContent = computed(() => props.message.content.slice(0, textShown.value))
@@ -419,15 +558,48 @@ watch(
   { flush: 'post' },
 )
 
+onMounted(() => {
+  if (isAssistant.value && !props.message.live) {
+    if (!segmentedEnabled.value && !roundLayoutEnabled.value) mdHtml.value = md.render(props.message.content)
+    mdReady.value = true
+    void nextTick(() => {
+      // 延迟微小时间确保 v-html 节点完全挂载到 DOM 树
+      setTimeout(() => void renderMermaid(), 50)
+    })
+  }
+})
+
+// 监听段落/轮次 HTML 映射更新或就绪状态，确保分段与轮次场景下的 Mermaid 都能被触发渲染
+watch(
+  () => [mdReady.value, Object.keys(roundHtmlMap.value).length, Object.keys(segHtmlMap.value).length] as const,
+  ([ready]) => {
+    if (ready) {
+      void nextTick(() => {
+        setTimeout(() => void renderMermaid(), 50)
+      })
+    }
+  },
+  { flush: 'post' },
+)
+
 async function renderMermaid() {
-  const host = contentRef.value
+  const host = bubbleRef.value ?? contentRef.value
   if (!host) return
   const blocks = Array.from(host.querySelectorAll('pre.mermaid')) as HTMLElement[]
   if (!blocks.length) return
   // 必须在 mermaid.run 之前保存原始源码（渲染后 pre 内容会变成 SVG/CSS）
   // 查看源码时把 ICON（emoji 图标）还原为实际字符：移除 🔍🛡️✈️🚦 等图形图标，
   // 保留其余纯文本字符 —— 仅作用于源码视图文本，不影响图上渲染
-  const raws = blocks.map((b) => (b.textContent ?? '').replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, ''))
+  const raws = blocks.map((b) => {
+    if (b.dataset.raw) {
+      try {
+        return decodeURIComponent(escape(atob(b.dataset.raw)))
+      } catch {
+        /* fallback to textContent */
+      }
+    }
+    return (b.textContent ?? '').replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
+  })
   try {
     await mermaid.run({ nodes: blocks, suppressErrors: true })
   } catch {
@@ -451,6 +623,7 @@ async function renderMermaid() {
       ['in', '放大', '＋'],
       ['reset', '重置（1:1）', '↺'],
       ['drag', '拖动', '✋'],
+      ['fullscreen', '全屏放大', '⛶'],
       ['source', '查看源码', '📄'],
       ['copy', '复制源码', '📋'],
     ]
@@ -558,6 +731,12 @@ function onMermaidToolsClick(e: MouseEvent) {
       break
     case 'source':
       v.showingSource = !v.showingSource
+      break
+    case 'fullscreen':
+      {
+        const svg = box.querySelector('svg')
+        if (svg) openMermaidViewer(svg.outerHTML)
+      }
       break
     case 'copy':
       if (v.source) {
@@ -690,6 +869,39 @@ function prettyArgs(raw?: string): string {
         />
       </div>
       <ImageViewer :visible="viewerIndex >= 0" :srcs="previewSrcList" :links="previewLinks" :index="Math.max(0, viewerIndex)" @close="viewerIndex = -1" />
+
+      <!-- Mermaid 全屏查看器（支持滚轮缩放、拖拽平移、1:1复位；点击背景或 ESC 关闭） -->
+      <teleport to="body">
+        <div
+          v-if="mermaidViewerOpen"
+          class="mermaid-viewer-mask"
+          @wheel.prevent="onMermaidViewerWheel"
+          @pointerdown="onMermaidViewerPointerDown"
+          @pointermove="onMermaidViewerPointerMove"
+          @pointerup="onMermaidViewerPointerUp"
+          @pointerleave="onMermaidViewerPointerUp"
+          @click="onMermaidViewerClick"
+          @dblclick="resetMermaidViewer"
+        >
+          <div
+            class="mermaid-viewer-content"
+            :style="{
+              transform: `translate(${mermaidViewerTx}px, ${mermaidViewerTy}px) scale(${mermaidViewerScale})`,
+              width: mermaidViewerFit.w ? mermaidViewerFit.w + 'px' : undefined,
+              height: mermaidViewerFit.h ? mermaidViewerFit.h + 'px' : undefined,
+            }"
+            v-html="mermaidViewerSvgHtml"
+          ></div>
+          <div class="iv-toolbar">
+            <button type="button" class="iv-btn" :title="t('chat.viewerZoomOut')" @click.stop="zoomMermaidViewer(-1)">−</button>
+            <span class="iv-scale">{{ Math.round(mermaidViewerScale * 100) }}%</span>
+            <button type="button" class="iv-btn" :title="t('chat.viewerZoomIn')" @click.stop="zoomMermaidViewer(1)">+</button>
+            <button type="button" class="iv-btn" :title="t('chat.viewerReset')" @click.stop="resetMermaidViewer">1:1</button>
+            <span class="iv-sep"></span>
+            <button type="button" class="iv-btn iv-close" :title="t('chat.viewerClose')" @click.stop="closeMermaidViewer">✕</button>
+          </div>
+        </div>
+      </teleport>
 
       <!-- 团队协作轮次面板（责任方案 → 协助建议 → 评估 → 最终结果；流式中实时增长） -->
       <TeamPanel v-if="isAssistant && isTeamMessage" :rounds="message.teamRounds ?? []" :running="streamingNow" />
@@ -1245,39 +1457,59 @@ function prettyArgs(raw?: string): string {
   overflow-x: auto;
   margin: 0.6em 0 !important;
 }
-/* Mermaid 图：居中、自适应宽度 + 交互工具条（放大/缩小/重置/拖动） */
+/* Mermaid 图：居中、自适应宽度 + 交互工具条（放大/缩小/重置/拖动/全屏） */
 .md pre.mermaid {
   background: transparent;
   border: none;
   text-align: center;
   padding: 4px 0;
+  overflow: visible;
 }
 
 .md pre.mermaid svg {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
+  transition: transform 0.1s ease-out;
 }
 
 .mermaid-box {
   position: relative;
   margin: 8px 0;
+  overflow: hidden;
+  border: 1px solid var(--nc-border);
+  border-radius: 10px;
+  background: var(--nc-surface);
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mermaid-box pre.mermaid {
+  margin: 0 !important;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .mermaid-box .mermaid-tools {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 6px;
+  right: 6px;
   display: flex;
-  gap: 2px;
+  gap: 3px;
   background: var(--nc-surface);
   border: 1px solid var(--nc-border);
   border-radius: 8px;
-  padding: 2px;
-  opacity: 0;
+  padding: 3px;
+  opacity: 0.6;
   transition: opacity 0.15s;
   z-index: 5;
   user-select: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
 .mermaid-box:hover .mermaid-tools {
@@ -1285,12 +1517,12 @@ function prettyArgs(raw?: string): string {
 }
 
 .mermaid-box .mermaid-tools button {
-  min-width: 22px;
-  height: 22px;
+  min-width: 24px;
+  height: 24px;
   border: none;
   background: transparent;
   color: var(--nc-text);
-  border-radius: 6px;
+  border-radius: 5px;
   cursor: pointer;
   font-size: 13px;
   line-height: 1;
@@ -1300,7 +1532,7 @@ function prettyArgs(raw?: string): string {
 }
 
 .mermaid-box .mermaid-tools button:hover {
-  background: rgba(148, 163, 184, 0.15);
+  background: rgba(148, 163, 184, 0.2);
 }
 
 .mermaid-box.dragging {
@@ -1320,9 +1552,114 @@ function prettyArgs(raw?: string): string {
   border-radius: 8px;
   padding: 10px 12px;
   margin: 4px 0;
+  width: 100%;
+  box-sizing: border-box;
   overflow-x: auto;
   white-space: pre;
   text-align: left;
+}
+
+/* 全屏查看器（teleport 到 body）：定位/层级/背景必须在本组件内自带，
+   不能依赖 ImageViewer.vue 的 scoped .iv-mask —— scoped 选择器带的是该组件的
+   data-v 哈希，与本组件 teleport 出的节点不匹配，否则浮层会落到页面末尾且透明不可见 */
+.mermaid-viewer-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 16, 30, 0.92);
+  cursor: grab;
+  user-select: none;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.mermaid-viewer-mask:active {
+  cursor: grabbing;
+}
+
+.mermaid-viewer-content {
+  max-width: 95vw;
+  max-height: 90vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition: transform 0.1s ease-out;
+}
+
+.mermaid-viewer-content :deep(svg) {
+  /* 尺寸由容器（按视口等比适配）决定，SVG 铺满容器并按 preserveAspectRatio 自动等比留白，
+     避免 mermaid 原始 width/height 很小时全屏里依旧是巴掌大的图 */
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  display: block;
+  background: var(--nc-surface);
+  border-radius: 8px;
+  padding: 16px;
+  box-sizing: border-box;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+}
+
+/* 查看器工具条（同样自带样式，不依赖 ImageViewer 的 scoped .iv-* 规则） */
+.mermaid-viewer-mask .iv-toolbar {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  backdrop-filter: blur(4px);
+}
+
+.mermaid-viewer-mask .iv-btn {
+  min-width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #e2e8f0;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.mermaid-viewer-mask .iv-btn:hover {
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.mermaid-viewer-mask .iv-close {
+  margin-left: 6px;
+  background: rgba(239, 68, 68, 0.55);
+}
+
+.mermaid-viewer-mask .iv-close:hover {
+  background: rgba(239, 68, 68, 0.8);
+}
+
+.mermaid-viewer-mask .iv-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.mermaid-viewer-mask .iv-scale {
+  min-width: 52px;
+  text-align: center;
+  color: #e2e8f0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---- Token 使用情况浮窗（popper teleport 到 body，需非 scoped 样式） ---- */
