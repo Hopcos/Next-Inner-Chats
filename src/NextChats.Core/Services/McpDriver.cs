@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Client;
@@ -31,6 +32,77 @@ public sealed class McpDriver : IMcpDriver
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<Guid, Lazy<Task<McpClient>>> _connections = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _locks = new();
+    /// <summary>每台服务器已协商成功的协议版本下标（-1/缺失 = 未降级，使用 SDK 默认“最新规范”）</summary>
+    private readonly ConcurrentDictionary<Guid, int> _protocolVersionIndex = new();
+
+    /// <summary>
+    /// 协议版本降级候选（新的在前）。SDK 2.2.0 默认按最新规范 2026-07-28 请求，
+    /// 但很多自建网关只在 initialize 里回显版本、随后对非 initialize 请求做严格头校验并拒绝，
+    /// 表现为 tools/list、tools/call 报 “MCP-Protocol-Version ... is not supported”。
+    /// 默认先不指定版本（保留 SDK 自动协商能力），被拒时按本列表逐级降级并记住生效版本。
+    /// </summary>
+    private static readonly string[] ProtocolVersionCandidates =
+    [
+        "2025-11-25", // MCP 规范 2025-11-25
+        "2025-06-18", // MCP 规范 2025-06-18（当前被最多网关支持）
+        "2025-03-26", // MCP 规范 2025-03-26
+        "2024-11-05", // MCP 规范 2024-11-05（最早版本）
+    ];
+
+    private static readonly Regex ProtocolVersionRejectionPattern = new(
+        "MCP-Protocol-Version|protocol version '[^']*' is not supported|does not support the requested protocol version",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>判断异常是否为“服务端不接受该协议版本”（含 SDK 初始化握手拒绝与网关 400 头校验拒绝）</summary>
+    private static bool IsProtocolVersionRejection(string? message) =>
+        !string.IsNullOrWhiteSpace(message) && ProtocolVersionRejectionPattern.IsMatch(message);
+
+    /// <summary>当前生效的协议版本；null 表示不指定，交由 SDK 使用最新规范并自行协商</summary>
+    private string? CurrentProtocolVersion(Guid serverId) =>
+        _protocolVersionIndex.TryGetValue(serverId, out var idx) && idx >= 0 && idx < ProtocolVersionCandidates.Length
+            ? ProtocolVersionCandidates[idx]
+            : null;
+
+    /// <summary>降级到下一候选版本；已无候选返回 false</summary>
+    private bool TryAdvanceProtocolVersion(Guid serverId)
+    {
+        var next = _protocolVersionIndex.TryGetValue(serverId, out var idx) ? idx + 1 : 0;
+        if (next >= ProtocolVersionCandidates.Length) return false;
+        _protocolVersionIndex[serverId] = next;
+        return true;
+    }
+
+    /// <summary>
+    /// 首次降级时跳过 SDK 自动协商到的版本（它已被服务端拒绝），从“严格低于它”的候选开始，
+    /// 避免对同一个版本重复踩坑；之后按候选链逐级下降。
+    /// </summary>
+    private bool TryDowngradeProtocolVersion(Guid serverId, string? negotiatedVersion)
+    {
+        if (_protocolVersionIndex.ContainsKey(serverId))
+        {
+            return TryAdvanceProtocolVersion(serverId);
+        }
+
+        var start = 0;
+        if (!string.IsNullOrEmpty(negotiatedVersion))
+        {
+            // ISO 日期字符串可直接按序数比较
+            while (start < ProtocolVersionCandidates.Length
+                   && string.CompareOrdinal(ProtocolVersionCandidates[start], negotiatedVersion) >= 0)
+            {
+                start++;
+            }
+        }
+
+        if (start >= ProtocolVersionCandidates.Length)
+        {
+            _protocolVersionIndex[serverId] = ProtocolVersionCandidates.Length; // 标记已用尽
+            return false;
+        }
+
+        _protocolVersionIndex[serverId] = start;
+        return true;
+    }
 
     public McpDriver(IHttpClientProvider http, ISecurityService security, IMcpOAuthService oauth, ILoggerFactory loggerFactory)
     {
@@ -90,14 +162,37 @@ public sealed class McpDriver : IMcpDriver
 
     private async Task<McpClient> CreateClientAsync(McpServer server, CancellationToken ct)
     {
-        var transport = await CreateTransportAsync(server, ct).ConfigureAwait(false);
-        var options = new McpClientOptions
+        Exception? lastError = null;
+        // 逐级协商：默认不指定版本；若服务端拒绝（initialize 阶段即可拒绝），下降一档重连
+        for (var tryCount = 0; tryCount <= ProtocolVersionCandidates.Length; tryCount++)
         {
-            ClientInfo = new Implementation { Name = ClientName, Version = ClientVersion },
-        };
-        _logger.LogInformation("MCP 连接建立 server={Server} transport={Transport} endpoint={Endpoint}",
-            server.Name, server.Transport, MaskUri(server.Endpoint));
-        return await McpClient.CreateAsync(transport!, options, _loggerFactory, ct).ConfigureAwait(false);
+            var version = CurrentProtocolVersion(server.Id);
+            var transport = await CreateTransportAsync(server, ct).ConfigureAwait(false);
+            var options = new McpClientOptions
+            {
+                ClientInfo = new Implementation { Name = ClientName, Version = ClientVersion },
+            };
+            if (version is not null)
+            {
+                options.ProtocolVersion = version;
+            }
+
+            try
+            {
+                var client = await McpClient.CreateAsync(transport!, options, _loggerFactory, ct).ConfigureAwait(false);
+                _logger.LogInformation("MCP 连接建立 server={Server} transport={Transport} endpoint={Endpoint} protocolVersion={Version}",
+                    server.Name, server.Transport, MaskUri(server.Endpoint), version ?? "auto(latest)");
+                return client;
+            }
+            catch (Exception ex) when (IsProtocolVersionRejection(ex.Message) && TryAdvanceProtocolVersion(server.Id))
+            {
+                lastError = ex;
+                _logger.LogWarning("MCP 协议版本不被接受，自动降级重连 server={Server} rejected={Rejected} next={Next}",
+                    server.Name, version ?? "auto(latest)", CurrentProtocolVersion(server.Id) ?? "-");
+            }
+        }
+
+        throw lastError ?? new McpException($"MCP 协议版本协商失败 server={server.Name}");
     }
 
     /// <summary>
@@ -221,15 +316,19 @@ public sealed class McpDriver : IMcpDriver
             }
         }
 
-        for (var attempt = 1; attempt <= 2; attempt++) // 第一层：连接级重连一次
+        var budget = 2 + ProtocolVersionCandidates.Length + 1; // 常规重连 2 次 + 协议版本逐级降级
+        var downgrades = 0;
+        for (var attempt = 1; attempt <= budget; attempt++) // 第一层：连接级重连一次
         {
             attempts = attempt;
+            string? negotiated = null;
             try
             {
                 McpClient client;
                 try
                 {
                     client = await GetConnectionAsync(server, ct).ConfigureAwait(false);
+                    negotiated = TryGetNegotiatedVersion(client);
                 }
                 catch (Exception ex) when (attempt == 1)
                 {
@@ -255,7 +354,6 @@ public sealed class McpDriver : IMcpDriver
 
                 var result = await client.CallToolAsync(toolName, arguments, null, null, timeoutCts.Token).ConfigureAwait(false);
                 var text = RenderContent(result.Content);
-                sw.Stop();
 
                 if (result.IsError == true)
                 {
@@ -266,6 +364,21 @@ public sealed class McpDriver : IMcpDriver
                     var detail = string.IsNullOrWhiteSpace(text) || text == Texts.Get("MCP_NO_CONTENT", "en")
                         ? $"MCP server returned isError=true without content (tool '{toolName}'){structured}"
                         : $"{text}{structured}";
+
+                    // 网关把“协议版本不被上游接受”作为工具业务错误回传（isError=true，无异常）：
+                    // 同样按候选链降级并重试，否则用户只会看到 MCP_TOOL_ERROR
+                    if (downgrades < ProtocolVersionCandidates.Length
+                        && IsProtocolVersionRejection(detail)
+                        && TryDowngradeProtocolVersion(server.Id, negotiated))
+                    {
+                        downgrades++;
+                        attempt--; // 抵消本轮 for 自增
+                        _connections.TryRemove(server.Id, out _);
+                        _logger.LogWarning("MCP 工具返回协议版本不兼容，降级重试 trace={Trace} server={Server} tool={Tool} next={Next}",
+                            traceId, server.Name, toolName, CurrentProtocolVersion(server.Id) ?? "-");
+                        continue;
+                    }
+
                     return new McpToolResult(false, "", detail, "MCP_TOOL_ERROR", (int)sw.ElapsedMilliseconds, attempts, Retryable: false);
                 }
                 return new McpToolResult(true, text, null, null, (int)sw.ElapsedMilliseconds, attempts, Retryable: false);
@@ -285,6 +398,19 @@ public sealed class McpDriver : IMcpDriver
             {
                 lastEx = ex;
                 _connections.TryRemove(server.Id, out _);
+
+                // 协议版本不兼容：降到下一档版本并立即重试（不占用常规重试预算）
+                if (downgrades < ProtocolVersionCandidates.Length
+                    && IsProtocolVersionRejection(Brief(ex))
+                    && TryDowngradeProtocolVersion(server.Id, negotiated))
+                {
+                    downgrades++;
+                    attempt--; // 抵消本轮 for 自增
+                    _logger.LogWarning("MCP 协议版本不被接受，降级重试 trace={Trace} server={Server} tool={Tool} next={Next}",
+                        traceId, server.Name, toolName, CurrentProtocolVersion(server.Id) ?? "-");
+                    continue;
+                }
+
                 _logger.LogWarning(ex, "MCP 调用失败 trace={Trace} server={Server} tool={Tool}", traceId, server.Name, toolName);
             }
         }
@@ -387,7 +513,29 @@ public sealed class McpDriver : IMcpDriver
 
     public async Task<McpDiscoverResult> DiscoverAsync(McpServer server, CancellationToken ct)
     {
+        // 目录发现同样可能被版本头校验拒绝（initialize 成功、tools/list 才 400）：逐级降级重试
+        string? negotiated = null;
+        for (var downgrades = 0; ; downgrades++)
+        {
+            try
+            {
+                return await DiscoverCoreAsync(server, ct, v => negotiated = v).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (downgrades < ProtocolVersionCandidates.Length
+                                       && IsProtocolVersionRejection(Brief(ex))
+                                       && TryDowngradeProtocolVersion(server.Id, negotiated))
+            {
+                _connections.TryRemove(server.Id, out _);
+                _logger.LogWarning("MCP 协议版本不被接受，降级后重新发现 server={Server} next={Next}",
+                    server.Name, CurrentProtocolVersion(server.Id) ?? "-");
+            }
+        }
+    }
+
+    private async Task<McpDiscoverResult> DiscoverCoreAsync(McpServer server, CancellationToken ct, Action<string?>? onConnected = null)
+    {
         var client = await GetConnectionAsync(server, ct).ConfigureAwait(false);
+        onConnected?.Invoke(TryGetNegotiatedVersion(client));
         var items = new List<McpCatalogItem>();
 
         // 服务器级 Instructions（MCP 协议：initialize 结果携带；作为系统级使用指南注入 LLM system）
@@ -465,6 +613,19 @@ public sealed class McpDriver : IMcpDriver
         }
 
         return new McpDiscoverResult(server.Description, instructions, items);
+    }
+
+    /// <summary>读取 SDK 协商后的协议版本（拿不到时返回 null，不影响降级流程）</summary>
+    private static string? TryGetNegotiatedVersion(McpClient client)
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(client.NegotiatedProtocolVersion) ? null : client.NegotiatedProtocolVersion;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>读取服务器 Instructions（initialize 结果，SDK 暴露为 McpClient.ServerInstructions）</summary>
