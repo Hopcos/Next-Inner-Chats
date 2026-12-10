@@ -398,7 +398,7 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   const tok = tokens[idx]
   const info = (tok.info ?? '').trim().toLowerCase()
   if (info === 'mermaid' || info.startsWith('mermaid ')) {
-    const rawB64 = btoa(unescape(encodeURIComponent(tok.content)))
+    const rawB64 = encodeMermaidRaw(tok.content)
     return `<pre class="mermaid" data-raw="${rawB64}">${md.utils.escapeHtml(tok.content)}</pre>\n`
   }
   // 代码块增强：语言高亮 + 顶栏（语言标签 / 格式化·复制按钮）
@@ -419,7 +419,228 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   )
 }
 
-mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose' })
+// ---------------- Mermaid 主题配色：跟随 NC 设计令牌，四套主题（极光/破晓/午夜/赛博）都清晰 ----------------
+/** 原始源码 ↔ Base64（UTF-8 安全；浏览器里没有 Node 的 Buffer） */
+function encodeMermaidRaw(text: string): string {
+  try {
+    return btoa(unescape(encodeURIComponent(text)))
+  } catch {
+    return ''
+  }
+}
+
+function decodeMermaidRaw(raw?: string): string {
+  if (!raw) return ''
+  try {
+    return decodeURIComponent(escape(atob(raw)))
+  } catch {
+    return ''
+  }
+}
+
+/** 读取当前主题的设计令牌（CSS 变量）；空值/取不到时退回默认 */
+function cssToken(name: string, fallback: string): string {
+  try {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    return v || fallback
+  } catch {
+    return fallback
+  }
+}
+
+interface Rgba { r: number; g: number; b: number; a: number }
+
+/** 用 canvas 把任意 CSS 颜色规范化成 rgba（支持 hex / rgb / rgba / 命名色 / 现代语法） */
+let colorCtx: CanvasRenderingContext2D | null | undefined
+function parseColor(input: string): Rgba | null {
+  if (colorCtx === undefined) {
+    try {
+      colorCtx = document.createElement('canvas').getContext('2d')
+    } catch {
+      colorCtx = null
+    }
+  }
+  if (!colorCtx) return null
+  colorCtx.fillStyle = '#000000'
+  colorCtx.fillStyle = input
+  const v = String(colorCtx.fillStyle)
+  if (v.startsWith('#')) {
+    const hex = v.slice(1)
+    const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex.slice(0, 6)
+    return { r: parseInt(full.slice(0, 2), 16), g: parseInt(full.slice(2, 4), 16), b: parseInt(full.slice(4, 6), 16), a: 1 }
+  }
+  const m = v.match(/rgba?\(([^)]+)\)/)
+  if (!m) return null
+  const p = m[1].split(/[,\s/]+/).map((x) => parseFloat(x)).filter((x) => !Number.isNaN(x))
+  if (p.length < 3) return null
+  return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }
+}
+
+const rgbaCss = (c: Rgba): string =>
+  `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${Math.round(c.a * 100) / 100})`
+
+/** 不透明化：把半透明令牌压到画布色上，避免 mermaid（khroma）拿到带 alpha 的颜色后推导出脏色 */
+function solidOn(color: string, canvas: Rgba, fallback: string): string {
+  const c = parseColor(color) ?? parseColor(fallback)
+  if (!c) return fallback
+  const a = Math.min(1, Math.max(0, c.a))
+  return rgbaCss({ r: c.r * a + canvas.r * (1 - a), g: c.g * a + canvas.g * (1 - a), b: c.b * a + canvas.b * (1 - a), a: 1 })
+}
+
+/** 按比例把 a 混向 b（ratio=1 全 a，0 全 b） */
+function mixCss(a: string, b: string, ratio: number): string {
+  const ca = parseColor(a)
+  const cb = parseColor(b)
+  if (!ca || !cb) return a
+  return rgbaCss({ r: ca.r * ratio + cb.r * (1 - ratio), g: ca.g * ratio + cb.g * (1 - ratio), b: ca.b * ratio + cb.b * (1 - ratio), a: 1 })
+}
+
+/** 相对亮度（WCAG），用于判断当前主题深浅 */
+function luminanceOf(c: Rgba): number {
+  const f = (v: number) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+
+/**
+ * 生成并应用与当前主题匹配的 Mermaid 配色：
+ * 画布 = surface-solid，节点 = 主色薄染、边框 = 主色、连线/箭头 = 次级文字色，
+ * 标签底色 = 画布色（保证压在连线上也能读），子图/时序/注解/饼图同步映射。
+ */
+function applyMermaidTheme() {
+  const canvasToken = cssToken('--nc-surface-solid', cssToken('--nc-bg', '#0b1220'))
+  const canvasRgba = parseColor(canvasToken) ?? { r: 11, g: 18, b: 32, a: 1 }
+  const canvas = rgbaCss({ ...canvasRgba, a: 1 })
+  const dark = luminanceOf(canvasRgba) < 0.35
+
+  const text = solidOn(cssToken('--nc-text', dark ? '#e6edf6' : '#0f172a'), canvasRgba, '#e6edf6')
+  const textDim = solidOn(cssToken('--nc-text-dim', dark ? '#9aa8bc' : '#475569'), canvasRgba, '#9aa8bc')
+  const textFaint = solidOn(cssToken('--nc-text-faint', dark ? '#7d8ca3' : '#64748b'), canvasRgba, '#7d8ca3')
+  const primary = solidOn(cssToken('--nc-primary', '#2dd4bf'), canvasRgba, '#2dd4bf')
+  const accent = solidOn(cssToken('--nc-accent', primary), canvasRgba, primary)
+  const danger = solidOn(cssToken('--nc-danger', '#f87171'), canvasRgba, '#f87171')
+
+  const nodeFill = mixCss(primary, canvas, dark ? 0.16 : 0.12)
+  const nodeFillAlt = mixCss(accent, canvas, dark ? 0.16 : 0.12)
+  const clusterFill = mixCss(text, canvas, dark ? 0.05 : 0.04)
+  const fontFamily = (() => {
+    try {
+      return getComputedStyle(document.body).fontFamily || 'system-ui, sans-serif'
+    } catch {
+      return 'system-ui, sans-serif'
+    }
+  })()
+
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'loose',
+    theme: 'base',
+    fontFamily,
+    themeVariables: {
+      darkMode: dark,
+      background: canvas,
+      fontFamily,
+      fontSize: '14px',
+      // 通用节点/连线
+      textColor: text,
+      primaryColor: nodeFill,
+      primaryTextColor: text,
+      primaryBorderColor: primary,
+      secondaryColor: nodeFillAlt,
+      secondaryTextColor: text,
+      secondaryBorderColor: accent,
+      tertiaryColor: clusterFill,
+      tertiaryTextColor: text,
+      tertiaryBorderColor: textFaint,
+      mainBkg: nodeFill,
+      nodeBorder: primary,
+      nodeTextColor: text,
+      lineColor: textDim, // 连线/箭头：在明暗主题下都 ≥3:1
+      titleColor: text,
+      edgeLabelBackground: canvas, // 连线上的文字底衬=画布色，避免与线条互相干扰
+      labelBackgroundColor: canvas,
+      labelTextColor: text,
+      loopTextColor: text,
+      // 子图
+      clusterBkg: clusterFill,
+      clusterBorder: textFaint,
+      // 时序图
+      actorBkg: nodeFill,
+      actorBorder: primary,
+      actorTextColor: text,
+      actorLineColor: textDim,
+      signalColor: textDim,
+      signalTextColor: text,
+      activationBkgColor: mixCss(primary, canvas, 0.3),
+      activationBorderColor: primary,
+      sequenceNumberColor: text,
+      // 注解
+      noteBkgColor: mixCss(accent, canvas, 0.18),
+      noteTextColor: text,
+      noteBorderColor: accent,
+      // 类图 / 状态图
+      classText: text,
+      // 饼图
+      pieTitleTextColor: text,
+      pieSectionTextColor: dark ? canvas : text,
+      pieLegendTextColor: text,
+      pieStrokeColor: canvas,
+      pieOuterStrokeColor: textFaint,
+      pie1: primary,
+      pie2: accent,
+      pie3: mixCss(primary, canvas, 0.6),
+      pie4: mixCss(accent, canvas, 0.6),
+      pie5: mixCss(textDim, canvas, 0.5),
+      pie6: mixCss(textFaint, canvas, 0.55),
+      pie7: mixCss(primary, canvas, 0.35),
+      pie8: mixCss(accent, canvas, 0.35),
+      // 甘特图
+      sectionBkgColor: clusterFill,
+      altSectionBkgColor: canvas,
+      sectionBkgColor2: mixCss(primary, canvas, 0.1),
+      taskBkgColor: nodeFill,
+      taskBorderColor: primary,
+      taskTextColor: text,
+      taskTextDarkColor: text,
+      taskTextOutsideColor: text,
+      activeTaskBkgColor: mixCss(primary, canvas, 0.55),
+      activeTaskBorderColor: primary,
+      doneTaskBkgColor: mixCss(textFaint, canvas, 0.4),
+      doneTaskBorderColor: textFaint,
+      critBkgColor: danger,
+      critBorderColor: danger,
+      gridColor: textFaint,
+    },
+  })
+}
+
+applyMermaidTheme()
+
+/** 主题切换后重渲染：用 data-raw 里的原始源码重建 <pre class="mermaid">，再按新配色绘制 */
+async function rerenderMermaidForTheme() {
+  const host = bubbleRef.value ?? contentRef.value
+  if (!host) return
+  const boxes = Array.from(host.querySelectorAll<HTMLDivElement>('.mermaid-box'))
+  for (const box of boxes) {
+    const pre = box.querySelector<HTMLElement>('pre.mermaid')
+    const raw = pre?.dataset.raw
+    const fallbackText = pre?.textContent ?? ''
+    const parent = box.parentElement
+    if (!parent) continue
+    const fresh = document.createElement('pre')
+    fresh.className = 'mermaid'
+    if (raw) fresh.dataset.raw = raw
+    fresh.textContent = decodeMermaidRaw(raw) || fallbackText
+    parent.insertBefore(fresh, box)
+    box.remove()
+    mermaidViews.delete(box)
+  }
+  applyMermaidTheme()
+  await nextTick()
+  void renderMermaid()
+}
 
 const mdHtml = ref(!props.message.live && isAssistant.value && props.message.content ? md.render(props.message.content) : '')
 const mdReady = ref(!props.message.live) // 非 live 历史消息初始即为就绪态，跳过打字机与揭示延迟直接 Markdown
@@ -569,6 +790,20 @@ onMounted(() => {
   }
 })
 
+// 主题切换（极光/破晓/午夜/赛博）→ 按新配色重绘本消息里的所有 Mermaid 图
+let themeObserver: MutationObserver | undefined
+onMounted(() => {
+  themeObserver = new MutationObserver((records) => {
+    if (records.some((r) => r.attributeName === 'data-theme')) void rerenderMermaidForTheme()
+  })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+})
+
+onUnmounted(() => {
+  themeObserver?.disconnect()
+  themeObserver = undefined
+})
+
 // 监听段落/轮次 HTML 映射更新或就绪状态，确保分段与轮次场景下的 Mermaid 都能被触发渲染
 watch(
   () => [mdReady.value, Object.keys(roundHtmlMap.value).length, Object.keys(segHtmlMap.value).length] as const,
@@ -587,17 +822,14 @@ async function renderMermaid() {
   if (!host) return
   const blocks = Array.from(host.querySelectorAll('pre.mermaid')) as HTMLElement[]
   if (!blocks.length) return
+  // 每次绘制前按当前主题刷新配色（切换主题 / 首次挂载都能拿到正确颜色）
+  applyMermaidTheme()
   // 必须在 mermaid.run 之前保存原始源码（渲染后 pre 内容会变成 SVG/CSS）
   // 查看源码时把 ICON（emoji 图标）还原为实际字符：移除 🔍🛡️✈️🚦 等图形图标，
   // 保留其余纯文本字符 —— 仅作用于源码视图文本，不影响图上渲染
   const raws = blocks.map((b) => {
-    if (b.dataset.raw) {
-      try {
-        return decodeURIComponent(escape(atob(b.dataset.raw)))
-      } catch {
-        /* fallback to textContent */
-      }
-    }
+    const decoded = decodeMermaidRaw(b.dataset.raw)
+    if (decoded) return decoded
     return (b.textContent ?? '').replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
   })
   try {
@@ -1479,11 +1711,15 @@ function prettyArgs(raw?: string): string {
   overflow: hidden;
   border: 1px solid var(--nc-border);
   border-radius: 10px;
-  background: var(--nc-surface);
+  /* 图必须有确定画布色：与 mermaid 配色里的 background 保持一致，
+     避免深色主题下半透明卡片 + 透明 SVG 让连线“浮”在暗背景上看不清 */
+  background: var(--nc-surface-solid, var(--nc-surface));
   min-height: 120px;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 10px 12px;
+  box-sizing: border-box;
 }
 
 .mermaid-box pre.mermaid {
@@ -1598,7 +1834,8 @@ function prettyArgs(raw?: string): string {
   max-width: none !important;
   max-height: none !important;
   display: block;
-  background: var(--nc-surface);
+  /* 与行内画布同色，保证全屏里连线/文字对比度一致 */
+  background: var(--nc-surface-solid, var(--nc-surface));
   border-radius: 8px;
   padding: 16px;
   box-sizing: border-box;
