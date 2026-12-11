@@ -878,6 +878,10 @@ function applyMermaidView(box: HTMLDivElement, v: MermaidView) {
     svg.style.transformOrigin = 'center center'
     svg.style.display = v.showingSource ? 'none' : ''
   }
+  // 查看源码时整个 pre.mermaid（图容器）一并隐藏：它也是 .mermaid-box 的 flex 子项，
+  // 若只藏 svg，它仍占一半宽度，导致源码框被挤到右侧一半
+  const pre = box.querySelector<HTMLElement>('pre.mermaid')
+  if (pre) pre.style.display = v.showingSource ? 'none' : ''
   let src = box.querySelector<HTMLElement>('.mermaid-source')
   if (v.showingSource) {
     if (!src) {
@@ -1787,12 +1791,17 @@ function prettyArgs(raw?: string): string {
   background: rgba(0, 0, 0, 0.25);
   border-radius: 8px;
   padding: 10px 12px;
-  margin: 4px 0;
-  width: 100%;
+  margin: 0;
+  /* 作为 .mermaid-box（flex 容器）内唯一的可见子项：弹性占满整行宽 */
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  width: auto;
   box-sizing: border-box;
   overflow-x: auto;
   white-space: pre;
   text-align: left;
+  align-self: stretch;
 }
 
 /* 全屏查看器（teleport 到 body）：定位/层级/背景必须在本组件内自带，
