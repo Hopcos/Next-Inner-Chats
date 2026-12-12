@@ -24,6 +24,12 @@ public sealed class PolicyOptions
     /// <summary>ReAct 最大迭代轮数（防止死循环烧 Token；触顶时引擎会下发提示事件）</summary>
     public int MaxReActSteps { get; set; } = 50;
 
+    /// <summary>
+    /// 单次 LLM 输出上限（max_tokens）。很多网关/代理在该值缺省时只给 4096，
+    /// 长回答或长工具调用参数会被截断 → 该轮无正文也无工具调用 → 会话"静默结束"。默认 16384。
+    /// </summary>
+    public int MaxOutputTokens { get; set; } = 16384;
+
     /// <summary>工具调用最大重试次数（错误进循环 + 重试策略，而不是打印一行就结束）</summary>
     public int MaxToolRetries { get; set; } = 2;
 
@@ -161,7 +167,7 @@ public sealed class A2AOptions
     /// <summary>???????(????????)</summary>
     public string ArtifactDirectory { get; set; } = "uploads/a2a";
 
-    /// <summary>?????????????????(?,?? 30�900)</summary>
+    /// <summary>默认审批超时（秒；A2A 会话，默认 600 秒）</summary>
     public int DefaultApprovalTimeoutSeconds { get; set; } = 600;
 
     /// <summary>SSE ????(?)</summary>

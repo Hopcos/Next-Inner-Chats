@@ -144,6 +144,8 @@ public static class InfrastructureExtensions
             await AddColumnIfMissingAsync(conn, "ChatMessages", "RoundsJson", "TEXT");
             // 图片附件 JSON（[{fileName,mimeType,url}]，文件落在 uploads/chat）——老库补列；全新库由 EnsureCreated 直接建列
             await AddColumnIfMissingAsync(conn, "ChatMessages", "AttachmentsJson", "TEXT");
+            // 上下文提示 JSON（字符串数组：压缩/截断/续写/不完整等）——老库补列；全新库由 EnsureCreated 直接建列
+            await AddColumnIfMissingAsync(conn, "ChatMessages", "ContextNotesJson", "TEXT");
             await AddTableIfMissingAsync(conn, "UserFavorites", """
                 CREATE TABLE "UserFavorites" (
                     "Id" TEXT NOT NULL CONSTRAINT "PK_UserFavorites" PRIMARY KEY,

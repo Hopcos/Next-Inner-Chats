@@ -88,6 +88,9 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
         var stableRounds = 0;  // 连续"调用 ⊆ 历史 seen"的轮数
 
         var maxRounds = request.MaxSteps > 0 ? request.MaxSteps : _policyOptions.Value.MaxReActSteps;
+        // 输出被长度上限截断时的自动续写次数（首轮之外最多 2 次），仍不完整则明确标记未完成
+        const int MaxLengthContinues = 2;
+        var lengthContinues = 0;
         var round = 1;
         for (; round <= maxRounds; round++)
         {
@@ -426,6 +429,26 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
             if (outcome.Finish == LlmFinishReason.Length)
             {
                 yield return AgentEvent.ContextEvent("truncated", Texts.Get("LLM_LENGTH_TRUNCATED", lang), trace);
+
+                // 自动续写：把已产出的片段作为助手消息落入上下文，再要求模型从截断处接着写。
+                // 常见于网关默认 4096 输出上限；不续写的话这一轮要么正文半截、要么（截断在工具调用 JSON 里）
+                // 完全没有产出，循环会把"空轮"当成最终答复而静默收尾。
+                if (lengthContinues < MaxLengthContinues)
+                {
+                    lengthContinues++;
+                    if (!string.IsNullOrWhiteSpace(outcome.Text))
+                    {
+                        messages.Add(LlmChatMessage.Assistant(outcome.Text, [], outcome.Reasoning));
+                    }
+                    messages.Add(LlmChatMessage.User(Texts.Get("LLM_CONTINUE_TRUNCATED", lang)));
+                    yield return AgentEvent.ContextEvent("truncated_continue",
+                        Texts.Get("LLM_CONTINUE_NOTE", lang, lengthContinues), trace);
+                    continue;
+                }
+
+                // 多次续写仍被截断：明确标记本次回答不完整，而不是伪装成已完成
+                yield return AgentEvent.ContextEvent("incomplete", Texts.Get("LLM_INCOMPLETE", lang), trace);
+                break;
             }
             break;
         }
@@ -478,6 +501,9 @@ public sealed class AgentLoopEngine : IAgentLoopEngine
                 Model = request.ModelOverride,
                 ThinkingEnabled = request.ThinkingEnabled,
                 ThinkingEffort = request.ThinkingEffort,
+                // 显式声明输出上限：不少网关/代理在缺省时只给 4096，会把长回答或长工具调用参数截断，
+                // 造成"该轮既无正文也无工具调用"的静默结束（用户只看到会话莫名停止）
+                MaxTokens = _policyOptions.Value.MaxOutputTokens > 0 ? _policyOptions.Value.MaxOutputTokens : null,
             };
 
             ILlmClient client = null!;

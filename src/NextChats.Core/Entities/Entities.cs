@@ -600,6 +600,12 @@ public class ChatMessage
     /// </summary>
     public string? RoundsJson { get; set; }
 
+    /// <summary>
+    /// 上下文提示 JSON（字符串数组）：如"上下文已压缩""输出被长度上限截断""已自动续写""回答不完整"等。
+    /// 流式时前端即时显示，历史重载时由本列还原（此前刷新后这些提示全部丢失，用户看不到"为什么停了"）。
+    /// </summary>
+    public string? ContextNotesJson { get; set; }
+
     public MessageStatus Status { get; set; } = MessageStatus.Complete;
 
     [MaxLength(128)] public string? Model { get; set; }

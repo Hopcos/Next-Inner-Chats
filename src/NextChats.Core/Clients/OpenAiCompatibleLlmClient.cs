@@ -361,7 +361,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         sw.Stop();
         usage ??= EstimateUsage(request, textSb.ToString(), reasoningSb.ToString());
 
-        if (toolAggregators.Count > 0)
+        // 输出被长度上限截断时不执行半截工具调用：此时 tool_calls 的 JSON 往往只写了一半，
+        // 解析失败会退化成"空参数调用"（曾导致 get_mr 漏参数），正确做法是让上层按截断续写/重发。
+        var truncated = string.Equals(finish, "length", StringComparison.OrdinalIgnoreCase);
+
+        if (!truncated && toolAggregators.Count > 0)
         {
             foreach (var (idx, (name, argsSb)) in toolAggregators.OrderBy(kv => kv.Key))
             {
@@ -379,10 +383,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         // 兼容网关收尾语义差异：部分网关在工具调用块之后仍以 finish_reason="stop"（而非 "tool_calls"）收尾
         // （例如 gemini gateway：上游 Gemini 工具调用后 finishReason=STOP，映射为 stop）。
         // 只要本流确实聚合到工具调用，就把完成语义规范为 ToolCalls，否则工具轮会被整轮丢弃。
-        var hasToolCalls = toolAggregators.Count > 0;
-        yield return new LlmChunk.Done(usage,
-            hasToolCalls ? LlmFinishReason.ToolCalls : finish == "tool_calls" ? LlmFinishReason.ToolCalls : LlmFinishReason.Stop,
-            _model, textSb.ToString(), reasoningSb.ToString());
+        // 另外必须完整映射 "length"：漏掉它会让被截断的一轮退化为 Stop，上层便当成"模型已给出最终答复"
+        // 而静默收尾（用户只看到会话莫名结束、无任何提示）。
+        var hasToolCalls = !truncated && toolAggregators.Count > 0;
+        var finishReason = truncated
+            ? LlmFinishReason.Length
+            : hasToolCalls || finish == "tool_calls" ? LlmFinishReason.ToolCalls : LlmFinishReason.Stop;
+        yield return new LlmChunk.Done(usage, finishReason, _model, textSb.ToString(), reasoningSb.ToString());
     }
 
     private string BuildChatUrl()

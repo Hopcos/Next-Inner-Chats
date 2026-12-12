@@ -1,4 +1,4 @@
-import { reactive, watch } from 'vue'
+﻿import { reactive, watch } from 'vue'
 import { Service, Context } from 'cordis'
 import { ElMessage } from 'element-plus'
 import { http, streamGet, streamPost, tokenStore, translateError } from '@/api/http'
@@ -187,6 +187,17 @@ const THEMES: readonly ThemeName[] = ['aurora', 'dawn', 'midnight', 'cyber']
 /** 默认主题：未主动选择过主题的用户使用 */
 export const DEFAULT_THEME: ThemeName = 'cyber'
 
+/** 解析服务端持久化的上下文提示（JSON 字符串数组）；损坏/空值一律返回空数组 */
+function parseContextNotes(raw?: string): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((x) => String(x ?? '').trim()).filter((x) => x.length > 0)
+  } catch {
+    return []
+  }
+}
 const THEME_KEY = 'nextchats.theme'
 /** 标记“用户主动选择过主题”（旧版启动时会把默认值 aurora 自动写入 THEME_KEY，需借此区分） */
 const THEME_EXPLICIT_KEY = 'nextchats.theme.explicit'
@@ -963,7 +974,7 @@ export class ChatService extends Service {
       reasoning: m.reasoning ?? '',
       thinkingOpen: false,
       tools,
-      contextNotes: [],
+      contextNotes: parseContextNotes((m as { contextNotesJson?: string }).contextNotesJson),
       rounds,
       teamRounds,
       status: (m.status === 'Complete' ? 'complete' : m.status === 'Stopped' ? 'stopped' : m.status === 'Failed' ? 'failed' : 'sending') as UiMessageStatus,

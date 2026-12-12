@@ -579,6 +579,8 @@ public sealed class ChatOrchestrator : IChatOrchestrator
         // 逐轮累积后整体落库 RoundsJson，前端按轮直读展示，无需偏移重排。
         var roundBufs = new List<(System.Text.StringBuilder Thinking, System.Text.StringBuilder Content, List<JsonObject> Tools)>();
         var toolTrace = new List<JsonObject>();
+        // 上下文提示（压缩/截断/自动续写/不完整…）：流式即时展示 + 落库，历史重载后仍能看到"为什么停了"
+        var contextNotes = new List<string>();
         var assistantStatus = MessageStatus.Complete;
         string? model = null;
         LlmUsage? totalUsage = null;
@@ -728,6 +730,15 @@ public sealed class ChatOrchestrator : IChatOrchestrator
                         failureMessage ??= ev.Message;
                         assistantStatus = ev.Code == "INTERRUPTED" ? MessageStatus.Stopped : MessageStatus.Failed;
                         break;
+                    case "context":
+                        // 压缩/截断/续写/不完整等提示：去重后收集，随消息落库（用户在历史里也能看到原因）
+                        if (!string.IsNullOrWhiteSpace(ev.Text))
+                        {
+                            var note = ev.Text!;
+                            if (!contextNotes.Contains(note)) contextNotes.Add(note);
+                            if (contextNotes.Count > 50) contextNotes.RemoveAt(0);
+                        }
+                        break;
                     case "done":
                         // 推理 token：优先用模型上报的 reasoning_tokens；网关未上报时按思考链文本长度估算（chars/4，与首轮兜底估算一致）
                         var reasoningTokens = ev.Usage?.ReasoningTokens ?? 0;
@@ -817,6 +828,7 @@ public sealed class ChatOrchestrator : IChatOrchestrator
             Reasoning = finalReasoning.Length > 0 ? finalReasoning.ToString() : null,
             ToolCallsJson = toolTrace.Count > 0 ? JsonSerializer.Serialize(toolTrace) : null,
             RoundsJson = roundsJson,
+            ContextNotesJson = contextNotes.Count > 0 ? JsonSerializer.Serialize(contextNotes) : null,
             Status = assistantStatus,
             Model = model,
             PromptTokens = totalUsage?.PromptTokens ?? 0,
